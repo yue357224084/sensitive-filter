@@ -54,9 +54,9 @@ describe("fail-closed 误阻断修复", () => {
     const { out, mapping } = renumber(sess, joined, boundaries)
     const pieces = out.split(glue)
     expect(pieces.length).toBe(parts.length)  // 分隔符存活（旧代码必败处）
-    expect(mapping[partA]).toMatch(/^\[SECRET_\d+\]$/)  // 子区间作为独立值进映射
-    expect(mapping[mid]).toMatch(/^\[SECRET_\d+\]$/)
-    expect(mapping[partB]).toMatch(/^\[SECRET_\d+\]$/)
+    expect(mapping[partA]).toMatch(/^\{\{SECRET_[a-z2-7]{10}\}\}$/)  // 子区间作为独立值进映射
+    expect(mapping[mid]).toMatch(/^\{\{SECRET_[a-z2-7]{10}\}\}$/)
+    expect(mapping[partB]).toMatch(/^\{\{SECRET_[a-z2-7]{10}\}\}$/)
     expect(out).not.toContain(pemBody)  // 敏感内容仍被掩（fail-closed 精神不变）
     saveMap(mapping, out)
     for (let i = 0; i < 3; i++) expect(rehydrate(pieces[i])).toBe(parts[i])  // 还原为子区间真值

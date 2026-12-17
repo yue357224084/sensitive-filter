@@ -7,9 +7,12 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createHash } from "node:crypto"
+import { makeToken } from "../sensitive-filter.mjs"
 
 const ROOT = join(import.meta.dir, "..")
 const PROXY = join(ROOT, "codex", "proxy.mjs")
+const SF_INSTRUCTION = JSON.parse(readFileSync(join(ROOT, "opencode", "plugins", "sensitive-filter.ts"), "utf8")
+  .match(/const SF_INSTRUCTION =\s*("[^"\r\n]*")/)[1])
 const HOST = "local" + "host" // 本机回环（源码不写字面 IP，防会话插件改写）
 
 const enc = new TextEncoder()
@@ -125,20 +128,20 @@ describe("codex proxy", () => {
     expect(mock.bodies.length).toBe(1)
 
     const got = JSON.parse(mock.bodies[0])
-    expect(got.instructions).toContain("[sensitive-filter]") // 指令段已注入
+    expect(got.instructions).toBe("你是助手，帮我处理下面内容。\n\n" + SF_INSTRUCTION)
     const allText = JSON.stringify(got)
     expect(allText).not.toContain(SK_KEY)
     expect(allText).not.toContain(REAL_PHONE)
     expect(allText).not.toContain(REAL_MAIL)
     expect(allText).not.toContain("user1:pass1")
-    expect(allText).toContain(T("SECRET", 1))
-    expect(allText).toContain(T("PHONE", 1))
-    expect(allText).toContain(T("EMAIL", 1))
-    expect(allText).toContain("socks5://" + T("SECRET", 2) + "@" + HOST) // userinfo 单独掩、host 保留
+    expect(allText).toContain(makeToken("SECRET", SK_KEY))
+    expect(allText).toContain(makeToken("PHONE", REAL_PHONE))
+    expect(allText).toContain(makeToken("EMAIL", REAL_MAIL))
+    expect(allText).toContain("socks5://" + makeToken("SECRET", "user1:pass1") + "@" + HOST) // userinfo 单独掩、host 保留
     mock.stop()
   })
 
-  test("(b) 同值二次请求占位符编号不变（确定性）", async () => {
+  test("(b) 同值二次请求占位符不变（确定性哈希）", async () => {
     const mock = startMock(() => Response.json({ ok: true }))
     const proxy = await startProxy(mock.url)
 
@@ -150,31 +153,39 @@ describe("codex proxy", () => {
       })
     }
     await send("auth=" + SK_KEY)
+    expect(JSON.parse(mock.bodies[0]).instructions).toBe(SF_INSTRUCTION) // 无自定义指令也注入同一份说明
     const t1 = JSON.parse(mock.bodies[0]).input[0].content[0].text
-    expect(t1).toContain(T("SECRET", 1))
+    expect(t1).toContain(makeToken("SECRET", SK_KEY))
 
     // 第二次：同值 + 一个新值（SK_KEY 加后缀成新 secret 串）
     await send("auth=" + SK_KEY + " other=" + SK_KEY + "X1")
     const t2 = JSON.parse(mock.bodies[1]).input[0].content[0].text
-    expect(t2).toContain(T("SECRET", 1)) // 同值同号
-    expect(t2).toContain(T("SECRET", 2)) // 新值递增编号
+    expect(t2).toContain(makeToken("SECRET", SK_KEY)) // 同值同占位符
+    expect(t2).toContain(makeToken("SECRET", SK_KEY + "X1")) // 新值新占位符
+    expect(makeToken("SECRET", SK_KEY + "X1")).not.toBe(makeToken("SECRET", SK_KEY))
     expect(t2).not.toContain(SK_KEY)
     mock.stop()
   })
 
-  test("(c) SSE 流占位符跨 chunk 拆分还原、不丢字节（拼全响应比对）", async () => {
+  test("(c) SSE 流占位符跨 chunk 拆分还原、不丢字节（{{KIND_hash}} 与旧格式）", async () => {
+    const tok = makeToken("SECRET", SSN_VAL)
+    const legacy = T("SECRET", 1)
     const mock = startMock(() => {
       const sse = new ReadableStream({
         start(c) {
-          c.enqueue(enc.encode("data: {\"text\":\"key is " + T("SECRET", 1))) // 断在占位符中间
-          c.enqueue(enc.encode("1]\"}\n\n" + "data: {\"text\":\"done\"}\n\n"))
+          const chunks = [
+            "data: {\"text\":\"key is " + tok.slice(0, 5),
+            tok.slice(5) + " legacy " + legacy.slice(0, 8),
+            legacy.slice(8) + "\"}\n\ndata: {\"text\":\"done\"}\n\n",
+          ]
+          for (const x of chunks) c.enqueue(enc.encode(x))
           c.close()
         },
       })
       return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
     })
     const proxy = await startProxy(mock.url)
-    writeMap(proxy.mapDir, [[T("SECRET", 1), SSN_VAL]])
+    writeMap(proxy.mapDir, [[tok, SSN_VAL], [legacy, REAL_PHONE]])
 
     const res = await fetch(proxy.url + "/v1/responses", {
       method: "POST",
@@ -182,22 +193,26 @@ describe("codex proxy", () => {
       body: JSON.stringify({ input: "hi" }),
     })
     const out = await res.text()
-    expect(out).toContain(SSN_VAL) // 占位符被还原为真值
-    expect(out).not.toContain(T("SECRET", 1)) // 占位符不再出现
-    const expected = "data: {\"text\":\"key is " + SSN_VAL + "1]\"}\n\n" + "data: {\"text\":\"done\"}\n\n"
+    expect(out).toContain(SSN_VAL) // 新格式被还原为真值
+    expect(out).toContain(REAL_PHONE) // 旧格式仍兼容还原
+    expect(out).not.toContain(tok)
+    expect(out).not.toContain(legacy)
+    const expected = "data: {\"text\":\"key is " + SSN_VAL + " legacy " + REAL_PHONE + "\"}\n\ndata: {\"text\":\"done\"}\n\n"
     expect(out).toBe(expected) // 无丢字节/重复：逐字节拼全比对
     mock.stop()
   })
 
   test("(d) 普通 JSON 响应递归还原", async () => {
+    const tokS = makeToken("SECRET", SSN_VAL)
+    const tokP = makeToken("PHONE", REAL_PHONE)
     const mock = startMock(() =>
       Response.json({
-        output: [{ content: [{ type: "output_text", text: "user=" + T("PHONE", 1) + " done" }] }],
-        meta: { nested: { deep: "token " + T("SECRET", 1) } },
+        output: [{ content: [{ type: "output_text", text: "user=" + tokP + " done" }] }],
+        meta: { nested: { deep: "token " + tokS } },
         untouched: "[" + "SECRET" + "_99] 不在映射中原样保留",
       }, { status: 200, headers: { "content-type": "application/json" } }))
     const proxy = await startProxy(mock.url)
-    writeMap(proxy.mapDir, [[T("SECRET", 1), SSN_VAL], [T("PHONE", 1), REAL_PHONE]])
+    writeMap(proxy.mapDir, [[tokS, SSN_VAL], [tokP, REAL_PHONE]])
 
     const res = await fetch(proxy.url + "/v1/responses", {
       method: "POST",
@@ -295,7 +310,7 @@ describe("codex proxy", () => {
     expect(sent).not.toContain(HEX32)
     expect(sent).not.toContain("p4ssw0rd")
     expect(sent).not.toContain(SK_KEY)
-    expect(sent).toContain(T("SECRET", 1))
+    expect(sent).toContain(makeToken("SECRET", SK_KEY))
     expect(proxy.getErr()).toMatch(/mask=[1-9]/) // 访问日志：确实掩了
 
     // 入站：占位符还原回真值
@@ -341,6 +356,121 @@ describe("codex proxy", () => {
     })
     expect(res2.status).toBe(200)
     expect(await res2.json()).toEqual({ ok: true })
+    mock.stop()
+  })
+
+  test("(j) 出站不复用旧格式/旧类别映射：新 HOST 用新格式，旧格式仅入站还原", async () => {
+    const hostname = "host-" + "203.0.113." + "91"
+    const newTok = makeToken("HOST", hostname)
+    const oldTok = T("IPV4", 88)
+    const mock = startMock(() => Response.json({ text: "old=" + oldTok + " new=" + newTok }))
+    const proxy = await startProxy(mock.url)
+    writeMap(proxy.mapDir, [[oldTok, hostname]])
+
+    const res = await fetch(proxy.url + "/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ input: "node " + hostname }),
+    })
+    expect(res.status).toBe(200)
+    const sent = mock.bodies[0]
+    expect(sent).not.toContain(hostname)
+    expect(sent).toContain(newTok) // 新出站始终按 HOST 类别生成新格式占位符
+    expect(sent).not.toContain(oldTok) // 不沿用旧格式/旧类别映射
+    const got = await res.json()
+    expect(got.text).toBe("old=" + hostname + " new=" + hostname) // 旧/new 入站均可还原
+    mock.stop()
+  })
+
+  test("(k) SSE 跨事件 delta 拼接还原，特殊字符真值保持合法 JSON", async () => {
+    const tokSplit = makeToken("SECRET", SSN_VAL)
+    const special = "line1\nline2 \"q\" \\ end"
+    const tokSpecial = makeToken("HOST", "host-" + "203.0.113." + "92")
+    const mock = startMock(() => {
+      const sse = new ReadableStream({
+        start(c) {
+          const send = (obj: unknown) => c.enqueue(enc.encode("event: response.output_text.delta\ndata: " + JSON.stringify(obj) + "\n\n"))
+          send({ type: "response.output_text.delta", delta: "A " + tokSplit.slice(0, 8) })
+          send({ type: "response.output_text.delta", delta: tokSplit.slice(8) + " B" })
+          send({ type: "response.output_text.delta", delta: " C " + tokSpecial })
+          c.enqueue(enc.encode("data: [DONE]\n\n"))
+          c.close()
+        },
+      })
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+    })
+    const proxy = await startProxy(mock.url)
+    writeMap(proxy.mapDir, [[tokSplit, SSN_VAL], [tokSpecial, special]])
+
+    const res = await fetch(proxy.url + "/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ input: "hi" }),
+    })
+    expect(res.status).toBe(200)
+    const out = await res.text()
+    const frames = out.split("\n\n").filter((x) => x.startsWith("event:"))
+    expect(frames.length).toBe(3)
+    const deltas = frames.map((f) => {
+      const dataLine = f.split("\n").find((l) => l.startsWith("data:"))!
+      return JSON.parse(dataLine.slice(5).trim()).delta as string
+    })
+    expect(deltas.join("")).toBe("A " + SSN_VAL + " B C " + special)
+    expect(out).not.toContain(tokSplit)
+    expect(out).not.toContain(tokSpecial)
+    expect(out).toContain("data: [DONE]")
+    mock.stop()
+  })
+
+  test("(l) SF-06 代理 SSE 交错输出与同帧多字段均按逻辑输出/字段路径隔离还原", async () => {
+    const tok = makeToken("SECRET", SSN_VAL)
+    let mode = "multiplex"
+    const mock = startMock(() => {
+      const sse = new ReadableStream({
+        start(c) {
+          const send = (o: unknown) => c.enqueue(enc.encode("data: " + JSON.stringify(o) + "\n\n"))
+          if (mode === "multiplex") {
+            const item = (id: string, idx: number, delta: string) => ({ type: "response.output_text.delta", item_id: id, output_index: idx, content_index: 0, delta })
+            send(item("msg_A", 0, "A " + tok.slice(0, 8)))
+            send(item("msg_B", 1, "other"))
+            send(item("msg_A", 0, tok.slice(8)))
+          } else {
+            const choice = (content: string, reasoning: string) => ({ choices: [{ index: 0, delta: { content, reasoning_content: reasoning } }] })
+            send(choice(tok.slice(0, 8), tok.slice(0, 9)))
+            send(choice(tok.slice(8), tok.slice(9)))
+          }
+          c.enqueue(enc.encode("data: [DONE]\n\n"))
+          c.close()
+        },
+      })
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+    })
+    const proxy = await startProxy(mock.url)
+    writeMap(proxy.mapDir, [[tok, SSN_VAL]])
+    const post = async () => {
+      const res = await fetch(proxy.url + "/v1/responses", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ input: "hi" }),
+      })
+      expect(res.status).toBe(200)
+      return (await res.text()).split(/\r?\n\r?\n/).filter(Boolean).map((f) => {
+        const l = f.split("\n").find((x) => x.startsWith("data:"))
+        try { return JSON.parse(l!.slice(5).trim()) } catch { return null }
+      }).filter(Boolean)
+    }
+    const mux = await post()
+    const byItem: Record<string, string> = {}
+    for (const o of mux) if (o.item_id) byItem[o.item_id] = (byItem[o.item_id] || "") + o.delta
+    expect(byItem).toEqual({ msg_A: "A " + SSN_VAL, msg_B: "other" })
+
+    mode = "dual"
+    const dual = await post()
+    const fields = { content: "", reasoning_content: "" }
+    for (const o of dual) {
+      const x = o.choices[0].delta
+      fields.content += x.content
+      fields.reasoning_content += x.reasoning_content
+    }
+    expect(fields).toEqual({ content: SSN_VAL, reasoning_content: SSN_VAL })
     mock.stop()
   })
 })

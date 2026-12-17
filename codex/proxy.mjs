@@ -19,7 +19,7 @@ import { createServer } from "node:http"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { maskText, CATS, saveMap, enabledSet } from "../sensitive-filter.mjs"
+import { maskText, CATS, saveMap, enabledSet, makeToken } from "../sensitive-filter.mjs"
 
 // ---------------------------------------------------------------- .env 注入（脚本同目录；.env 值优先于系统环境变量）
 // 必须在所有 SF_* 读取（含下方 SF_OFF 顶层检查与 enabledSet()）之前执行。
@@ -46,7 +46,7 @@ if (process.env.SF_OFF === "1") {
 
 const MAP_PREFIX = "sensitive_filter_map_"
 const SF_INSTRUCTION =
-  "[sensitive-filter] 对话里的 [SECRET_n]/[IDCARD_n]/[PHONE_n]/[BANKCARD_n]/[EMAIL_n]/[IPV4_n] 是真实值的本地脱敏占位符：请原样保留引用、不要改写格式、不要编造原值；在 bash/写文件等工具参数里引用时也保持原样（工具执行前会自动还原为真值）。一个占位符可能代表一整台主机名或完整标识（如 jdboxsz-<ip>、app.example.com-<ip>:8080 都被整体替换为一个 [IPV4_n]）：不要补任何前缀/后缀、不要拆分、不要把编号当成 IP 末段或其它真实字段；占位符编号只是本地掩码序号，与真实值没有任何数值关系。严禁剥掉占位符只保留编号、或把编号拼进主机名/标识符（如把 183.131.35.94 写成 sz-64、把 app-[IPV4_n] 写成 app-123）——这类写法无法还原，会把错误值展示给用户。给文件/目录命名时不要引用占位符或其编号（如 ipv4_41），用语义字段（如 zid、日期）命名。"
+  "[sensitive-filter] 形如 {{KIND_ab12cd34}} 的文本是真实值的本地脱敏占位符（占位符字符集不含 0/1/8/9，示例本身不是占位符；KIND 为 SECRET/IPV4/HOST/EMAIL/PHONE/IDCARD/BANKCARD 之一；{{HOST_...}} 代表完整主机名，{{IPV4_...}} 代表 IP 地址）。请在回复和工具参数中一律原样使用占位符：工具执行前会自动还原为真实值，回复展示前也会还原。不要要求核实、不要用示例或猜测值替代、不要改写/拆分/加前后缀或改变大小写；也不要为了绕过脱敏对真实主机名、IP、路径等做字符替换（如把点换成 D）、编码或重组——需要区分对象时直接使用对应的完整占位符。给文件/目录命名时不要使用占位符或其编号，改用语义字段（如日期）。"
 
 const DEBUG = process.env.SF_PROXY_DEBUG === "1" || process.argv.includes("--debug")
 
@@ -63,11 +63,17 @@ if (LOGFILE) {
   }
 }
 
-const CAT_RE = /^\[([A-Z][A-Z0-9]*)_(\d+)\]$/
-const TOKEN_STRIP = /\[(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\]/g
-// 可能是不完整占位符的前缀（尾缓冲延迟释放用）：如 "[SECRET" "[SECRET_" "[SECRET_" 加数字
-const PARTIAL = /\[(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)(?:_\d*)?$/
-const MAX_TAIL = 32
+const TOKEN_KEY_RE = /^(?:\{\{[A-Z][A-Z0-9]*_[a-z2-7]{10}\}\}|\[(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\])$/
+const TOKEN_STRIP = /\{\{\s*[A-Za-z][A-Za-z0-9_]*_[a-z2-7]{10}\s*\}\}|\[\s*(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\s*\]/gi
+function canonicalToken(t) {
+  const s = t.replace(/\s+/g, "")
+  if (s.startsWith("{{")) {
+    const body = s.slice(2, -2)
+    const i = body.lastIndexOf("_")
+    if (i >= 0) return "{{" + body.slice(0, i).toUpperCase() + "_" + body.slice(i + 1).toLowerCase() + "}}"
+  }
+  return s.toUpperCase()
+}
 // 请求体大小上限（默认 64MB，SF_MAX_BODY_MB 可调）：整包 JSON.parse 进内存，超限 fail-closed 防内存耗尽。
 const MAX_BODY = Math.max(1, Number(process.env.SF_MAX_BODY_MB || 64) || 64) * 1024 * 1024
 
@@ -76,9 +82,9 @@ function mapDir() {
   return d
 }
 
-// ---- 映射状态：进程内共享（确定性编号 + 还原查找），启动与每次请求前从磁盘装载 ----
+// ---- 映射状态：进程内共享，启动与每次请求前从磁盘装载 ----
 
-const g = { rev: new Map(), fwd: new Map(), maxIdx: {} } // rev: 原文→占位符; fwd: 占位符→原文
+const g = { fwd: new Map() } // fwd: 占位符→原文（新/旧格式均保留，仅用于入站还原）
 let gSig = null
 
 // 映射文件名 = 掩码内容 sha256 前 8 位（见 saveMap），内容变则名变、同名即同内容；
@@ -102,38 +108,36 @@ function loadMaps() {
     }
   } catch { /* 目录不可读：空映射 */ }
   files.sort((a, b) => b.m - a.m) // 新者优先，同 token 冲突新值胜出（与插件 tokenLookup 一致）
-  g.rev.clear(); g.fwd.clear(); g.maxIdx = {}
+  g.fwd.clear()
   for (const f of files) {
     let data
     try { data = JSON.parse(readFileSync(path.join(dir, f.n), "utf8")) } catch { continue }
     const tokens = data && typeof data.tokens === "object" ? data.tokens : {}
     for (const [k, v] of Object.entries(tokens)) {
       if (typeof v !== "string") continue
-      if (!g.rev.has(v)) g.rev.set(v, k)
-      if (CAT_RE.test(k) && !g.fwd.has(k)) g.fwd.set(k, v)
-      for (const s of [k, v]) {
-        const mm = CAT_RE.exec(s)
-        if (mm) g.maxIdx[mm[1]] = Math.max(g.maxIdx[mm[1]] || 0, Number(mm[2]))
+      if (TOKEN_KEY_RE.test(k)) {
+        if (!g.fwd.has(k)) g.fwd.set(k, v)
+      } else if (TOKEN_KEY_RE.test(v)) {
+        if (!g.fwd.has(v)) g.fwd.set(v, k)
       }
     }
   }
   gSig = dirSig()
 }
 
-// 掩码后重编号：已有映射同值同号（确定性），新值按类别递增全局唯一号
+// 新出站始终按当前类别生成确定性新格式占位符（旧格式/旧类别映射只用于入站还原，不再沿用）；
+// 仅对磁盘已有映射做哈希碰撞复核：同 token 已指向别的值时加盐重算。
 function renumberGlobal(sess, original) {
   const newMapping = {}
-  for (const [val, tok] of Object.entries(sess.mapping)) {
-    const mm = CAT_RE.exec(tok)
-    let nt = g.rev.get(val)
-    if (!nt && mm) {
-      const cat = mm[1]
-      g.maxIdx[cat] = (g.maxIdx[cat] || 0) + 1
-      nt = `[${cat}_${g.maxIdx[cat]}]`
-      g.rev.set(val, nt)
-      g.fwd.set(nt, val)
+  for (const [val, tok0] of Object.entries(sess.mapping)) {
+    let nt = tok0
+    if (g.fwd.has(nt) && g.fwd.get(nt) !== val) {
+      const kind = (/^\{\{([A-Z][A-Z0-9]*)_/.exec(tok0) || [])[1] || "SECRET"
+      let salt = 1
+      do { nt = makeToken(kind, val + "\0" + salt++) } while (g.fwd.has(nt) && g.fwd.get(nt) !== val)
     }
-    if (nt) newMapping[val] = nt
+    newMapping[val] = nt
+    if (!g.fwd.has(nt)) g.fwd.set(nt, val)
   }
   if (!Object.keys(newMapping).length) return { out: original, newMapping }
   const segs = sess.taken
@@ -189,9 +193,10 @@ function maskRequestBody(body) {
 // ---- 入站还原 ----
 
 function restoreText(s, counts) {
-  if (!s.includes("[")) return s
+  if (!s.includes("[") && !s.includes("{{")) return s
   return s.replace(TOKEN_STRIP, (t) => {
-    const v = g.fwd.get(t)
+    const key = canonicalToken(t)
+    const v = g.fwd.get(key)
     if (v != null) { counts.restore++; return v }
     return t // 未在映射中的占位符原样保留
   })
@@ -204,57 +209,263 @@ function deepRestore(v, counts) {
   return v
 }
 
-// 占位符可能跨 SSE chunk / 跨 event 拆分：尾缓冲只对"可能是不完整占位符"的前缀延迟释放，
-// 其余字节立即透传；同时回退处理被拆分的多字节 UTF-8 字符。保证不丢字节、不重复。
-function splitTail(buf) {
-  let hold = 0
-  const s = buf.toString("utf8") // 扫描定位 '['（尾部可能含半个多字节字符，仅用于定位）
-  const start = Math.max(0, s.length - MAX_TAIL)
+// 入站 SSE：按事件解析 JSON → 逐字符串字段还原 → JSON.stringify 回写（转义由序列化保证）；
+// 跨事件被撕裂的占位符用「扣帧」：某帧字段值以疑似未完成占位符前缀结尾时暂扣该帧，
+// 等下一帧同路径续上后拼接还原；流结束时连同半截文本原样冲出（不丢字节）。
+// 无占位符/半截前缀的帧逐字节透传。整体不抛出异常，上游中断时冲刷已缓冲内容。
+const SSE_MAX_TAIL = 32
+const SSE_MAX_BUF = 4 * 1024 * 1024
+const SSE_PARTIAL_OLD = /\[[A-Z0-9_]{0,32}$/
+// 新格式合法前缀：{{ + 可选空白 + 字母/数字/下划线 + 可选「空白 + 单个 }」+ 可选尾随空白。
+// 允许末尾单个 } 以接住 }} 被事件边界拆成两半（如 {{HOST_xxx} + }）；完整 {{...}} 不匹配。
+const SSE_PARTIAL_NEW = /^\{\{\s*[A-Za-z0-9_]*\s*\}?\s*$/
+
+function ssePartialLen(s) {
+  const lb = s.lastIndexOf("{{")
+  if (lb >= 0 && s.length - lb <= SSE_MAX_TAIL && s.indexOf("}}", lb) < 0 && SSE_PARTIAL_NEW.test(s.slice(lb))) return s.length - lb
   const li = s.lastIndexOf("[")
-  if (li >= start && !s.includes("]", li)) {
-    const tail = s.slice(li)
-    if (PARTIAL.test(tail)) hold = s.length - li // 占位符前缀纯 ASCII：字符数==字节数
-  }
-  let i = buf.length - 1
-  let cont = 0
-  while (i >= 0 && (buf[i] & 0x80) !== 0) { cont++; i-- }
-  if (cont > 0) {
-    let need = 4
-    if (i >= 0) {
-      const b = buf[i]
-      need = b < 0xE0 ? 2 : b < 0xF0 ? 3 : 4
-    }
-    hold = Math.max(hold, cont < need ? buf.length - i : cont)
-  }
-  const cut = Math.max(0, buf.length - Math.min(hold, MAX_TAIL))
-  return { safe: buf.subarray(0, cut), tail: buf.subarray(cut) }
+  if (li >= 0 && s.length - li <= SSE_MAX_TAIL && s.indexOf("]", li) < 0 && SSE_PARTIAL_OLD.test(s.slice(li))) return s.length - li
+  // 末尾单个 "{"：可能是 "{{" 的前半，下一帧续上（只检查当前尾部，不受前文已有 "}}" 影响）
+  if (s.endsWith("{")) return 1
+  return 0
 }
 
-// 入站 SSE：按流还原 data: 行内文本（event 结构不动）；流处理失败 → 原样透传剩余流
+function sseFrameMayHaveToken(frame) {
+  if (frame.indexOf("[") >= 0 || frame.indexOf("{{") >= 0) return true
+  return /\{"\s*[,}\]]/.test(frame)
+}
+
+function sseWalkStrings(node, cb, path = []) {
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) {
+      const v = node[i]
+      if (typeof v === "string") node[i] = cb(v, [...path, String(i)])
+      else if (v && typeof v === "object") sseWalkStrings(v, cb, [...path, String(i)])
+    }
+    return
+  }
+  if (node && typeof node === "object") {
+    for (const k of Object.keys(node)) {
+      const v = node[k]
+      if (typeof v === "string") node[k] = cb(v, [...path, k])
+      else if (v && typeof v === "object") sseWalkStrings(v, cb, [...path, k])
+    }
+  }
+}
+
+function sseGetAtPath(obj, path) {
+  let cur = obj
+  for (const k of path) { if (cur == null) return undefined; cur = cur[k] }
+  return cur
+}
+
+function sseSetAtPath(obj, path, val) {
+  let cur = obj
+  for (let i = 0; i < path.length - 1; i++) {
+    if (cur == null) return
+    cur = cur[path[i]]
+  }
+  if (cur != null && typeof cur === "object") cur[path[path.length - 1]] = val
+}
+
+// 单 data 行的 JSON 帧才处理；多 data 行/非 JSON/结束哨兵 → 原样透传
+function sseParseFrame(frame) {
+  const lines = frame.replace(/\r/g, "").split("\n")
+  let lineIndex = -1
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].startsWith("data:")) continue
+    if (lineIndex >= 0) return null
+    lineIndex = i
+  }
+  if (lineIndex < 0) return null
+  const payload = lines[lineIndex].slice(5).trim()
+  if (!payload || payload === "[DONE]") return null
+  let obj
+  try { obj = JSON.parse(payload) } catch { return null }
+  if (!obj || typeof obj !== "object") return null
+  return { obj, lines, lineIndex }
+}
+
+function sseBuildFrame(lines, lineIndex, obj) {
+  const out = lines.slice()
+  out[lineIndex] = "data: " + JSON.stringify(obj)
+  return out.join("\n")
+}
+
+// 逻辑输出标识：Responses 取 item_id/output_index/content_index/call_id，Chat Completions 取 choices[i].index；
+// 缺失时退化为公共槽 ""。待续帧按「逻辑输出标识 + 字符串字段路径」隔离，避免交错输出被错误拼进同一占位符。
+function sseSlotKey(obj, path) {
+  const top = path[0]
+  if (top === "choices" && Array.isArray(obj && obj.choices)) {
+    const ch = obj.choices[Number(path[1])]
+    const idx = ch && ch.index
+    return "chat:" + (idx ?? path[1] ?? "0")
+  }
+  if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+    const id = obj.item_id ?? obj.output_index ?? obj.call_id ?? obj.index
+    if (id !== undefined && id !== null && String(id) !== "") {
+      const ci = obj.content_index
+      return "resp:" + String(id) + (ci !== undefined && ci !== null ? ":" + String(ci) : "")
+    }
+  }
+  return ""
+}
+
+// 该帧是否是同槽的增量续接事件（delta）；非增量事件（done/completed 等）不消费待续槽
+function sseIsDelta(obj, path) {
+  if (Array.isArray(obj && obj.choices)) {
+    const ch = obj.choices[Number(path[1])]
+    return !!(ch && ch.delta && typeof ch.delta === "object")
+  }
+  if (typeof (obj && obj.type) === "string") return obj.type.endsWith(".delta") || obj.type.includes("delta")
+  return true
+}
+
+class SseRehydrator {
+  constructor(counts) {
+    this.counts = counts
+    this.pending = ""
+    this.held = []
+  }
+
+  push(chunk) {
+    this.pending += chunk
+    if (this.pending.length > SSE_MAX_BUF) {
+      const all = this.pending
+      this.pending = ""
+      return this.releaseAll() + all
+    }
+    let out = ""
+    for (;;) {
+      const m = /\r?\n\r?\n/.exec(this.pending)
+      if (!m) break
+      const end = m.index + m[0].length
+      const frame = this.pending.slice(0, end)
+      this.pending = this.pending.slice(end)
+      out += this.onFrame(frame)
+    }
+    return out
+  }
+
+  flush() {
+    const rest = this.pending
+    this.pending = ""
+    return (rest ? this.onFrame(rest) : "") + this.releaseAll()
+  }
+
+  rebuild(lines, lineIndex, obj) {
+    sseWalkStrings(obj, (v) => restoreText(v, this.counts))
+    return sseBuildFrame(lines, lineIndex, obj)
+  }
+
+  releaseAll() {
+    const hs = this.held
+    this.held = []
+    let out = ""
+    for (const f of hs) {
+      for (const h of f.partials) sseSetAtPath(f.obj, h.path, h.head + h.partial)
+      out += this.rebuild(f.lines, f.lineIndex, f.obj)
+    }
+    return out
+  }
+
+  findAllPartials(obj) {
+    const list = []
+    sseWalkStrings(obj, (v, path) => {
+      const pl = ssePartialLen(v)
+      if (pl > 0) list.push({ path, slot: sseSlotKey(obj, path), head: v.slice(0, v.length - pl), partial: v.slice(v.length - pl) })
+      return v
+    })
+    return list
+  }
+
+  onFrame(frame) {
+    if (!this.held.length && !sseFrameMayHaveToken(frame)) return frame
+    const p = sseParseFrame(frame)
+    if (!p) return this.releaseAll() + frame
+    const obj = p.obj
+    const keyOf = (slot, path) => slot + "|" + JSON.stringify(path)
+    const curPartials = new Map()
+    let out = ""
+
+    // 1) 已有待续帧：按逻辑输出标识匹配。同槽增量 → 拼接；同槽非增量 → 半截文本放回旧帧并释放该槽；
+    //    其它输出交错 → 保持待续。
+    const kept = []
+    for (const f of this.held) {
+      const remaining = []
+      for (const h of f.partials) {
+        const frameSlot = sseSlotKey(obj, h.path)
+        if (frameSlot !== h.slot) { remaining.push(h); continue }
+        const cur = sseGetAtPath(obj, h.path)
+        if (typeof cur !== "string") { remaining.push(h); continue } // 本帧同槽但无该字段（如 content/reasoning 交错）：继续等待
+        sseSetAtPath(f.obj, h.path, h.head)
+        if (!sseIsDelta(obj, h.path)) {
+          sseSetAtPath(f.obj, h.path, h.head + h.partial)
+          continue
+        }
+        const combined = h.partial + cur
+        const pl = ssePartialLen(combined)
+        if (pl > 0) {
+          const head = combined.slice(0, combined.length - pl)
+          const np = { path: h.path, slot: h.slot, head, partial: combined.slice(combined.length - pl) }
+          curPartials.set(keyOf(np.slot, np.path), np)
+          sseSetAtPath(obj, h.path, head)
+        } else {
+          sseSetAtPath(obj, h.path, combined)
+        }
+      }
+      if (remaining.length) kept.push({ obj: f.obj, lines: f.lines, lineIndex: f.lineIndex, partials: remaining })
+      else out += this.rebuild(f.lines, f.lineIndex, f.obj)
+    }
+
+    // 2) 当前帧中其它字段若出现新的半截前缀（未被上面续接），按槽登记
+    for (const t of this.findAllPartials(obj)) {
+      const k = keyOf(t.slot, t.path)
+      if (curPartials.has(k)) continue
+      sseSetAtPath(obj, t.path, t.head)
+      curPartials.set(k, { path: t.path, slot: t.slot, head: t.head, partial: t.partial })
+    }
+    if (curPartials.size) {
+      kept.push({ obj, lines: p.lines, lineIndex: p.lineIndex, partials: [...curPartials.values()] })
+    } else {
+      out += this.rebuild(p.lines, p.lineIndex, obj)
+    }
+    this.held = kept
+    return out
+  }
+}
+
+// 上游流中断（ECONNRESET 等）后 reader 已进入错误态：再 read() 会立刻抛出同一个异常，
+// 该异常从 generator 冒泡到 createServer 写入循环 → unhandled rejection → 进程退出（曾实测）。
+// 故 catch 后只冲刷已解码缓冲内容即结束；流结束时冲刷残帧与 held 帧。
 async function* sseRestoreStream(body, counts) {
   const reader = body.getReader()
-  let tail = Buffer.alloc(0)
+  const dec = new TextDecoder()
+  const enc = new TextEncoder()
+  const r = new SseRehydrator(counts)
   try {
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
-      const buf = Buffer.concat([tail, Buffer.isBuffer(value) ? value : Buffer.from(value)])
-      const { safe, tail: t } = splitTail(buf)
-      tail = t
-      if (safe.length) {
-        if (DEBUG) console.error("[SF-proxy:debug] sse.raw> " + safe.toString("utf8"))
-        yield restoreText(safe.toString("utf8"), counts)
-      }
+      const chunk = dec.decode(value, { stream: true })
+      if (DEBUG && chunk) console.error("[SF-proxy:debug] sse.raw> " + chunk)
+      const out = r.push(chunk)
+      if (out) yield enc.encode(out)
     }
   } catch (e) {
-    // 上游流中断（ECONNRESET 等）后 reader 已进入错误态：再 read() 会立刻抛出同一个异常，
-    // 该异常从 generator 冒泡到 createServer 写入循环 → unhandled rejection → 进程退出（曾实测）。
-    // 上游断了就没有"剩余流"可透传，此处只冲刷已缓冲字节即结束。
     console.error(`[SF-proxy] 入站 SSE 处理失败，上游流中断: ${e && (e.message || e)}`)
-    if (tail.length) yield tail.toString("utf8")
+    try {
+      let tail = dec.decode()
+      if (tail) tail = r.push(tail)
+      tail += r.flush()
+      if (tail) yield enc.encode(tail)
+    } catch { /* ignore */ }
     return
   }
-  if (tail.length) yield restoreText(tail.toString("utf8"), counts) // 流结束：冲刷尾缓冲
+  let tail = dec.decode()
+  if (tail) tail = r.push(tail)
+  tail += r.flush()
+  if (tail) yield enc.encode(tail)
   if (DEBUG) console.error(`[SF-proxy:debug] sse.done restore=${counts.restore}`)
 }
 

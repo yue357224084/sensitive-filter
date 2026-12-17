@@ -23,19 +23,24 @@ function mapDir(): string {
 }
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  fsyncSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { createHash } from "node:crypto"
+import { createHash, createHmac, randomBytes } from "node:crypto"
 
 // ---------------------------------------------------------------- .env 注入（脚本同目录；.env 值优先于系统环境变量）
 // 与 sensitive-filter.mjs / codex/proxy.mjs 同款实现；.env 不存在则静默跳过。
@@ -55,12 +60,105 @@ function loadDotEnv(): void {
 }
 loadDotEnv()
 
-// 占位符形如 [SECRET_1] / [IPV4_3] ...
-const TOKEN_HAS = /\[(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\]/
-const TOKEN_ANY = /\[(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\]/g
+// 占位符形如 {{KIND_xxxxxxxxxx}}（HMAC-SHA256 → 10 位小写 base32），旧格式 [KIND_n] 仅保留还原兼容。
+// 参考 magpie Privacy masking：类别名说明值的语义（HOST 为完整主机名、IPV4 为地址），随机感后缀
+// 与真实字段无任何数值关系，同一值跨批次/跨进程稳定复用，且无法由占位符反推低熵真值（IP/手机号）。
+const HASH_LEN = 10
+const TOKEN_SRC_NEW = "\\{\\{\\s*[A-Za-z][A-Za-z0-9_]*_[a-z2-7]{10}\\s*\\}\\}"
+const TOKEN_SRC_OLD = "\\[\\s*(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\\d+\\s*\\]"
+const TOKEN_HAS = new RegExp(TOKEN_SRC_NEW + "|" + TOKEN_SRC_OLD, "i")
+const TOKEN_ANY = new RegExp("(?:" + TOKEN_SRC_NEW + "|" + TOKEN_SRC_OLD + ")", "gi")
+
+function canonicalToken(t: string): string {
+  const s = t.replace(/\s+/g, "")
+  if (s.startsWith("{{")) {
+    const body = s.slice(2, -2)
+    const i = body.lastIndexOf("_")
+    if (i < 0) return s
+    return "{{" + body.slice(0, i).toUpperCase() + "_" + body.slice(i + 1).toLowerCase() + "}}"
+  }
+  return s.toUpperCase()
+}
 
 const SF_INSTRUCTION =
-  "[sensitive-filter] 对话里的 [SECRET_n]/[IDCARD_n]/[PHONE_n]/[BANKCARD_n]/[EMAIL_n]/[IPV4_n] 是真实值的本地脱敏占位符：请原样保留引用、不要改写格式、不要编造原值；在 bash/写文件等工具参数里引用时也保持原样（工具执行前会自动还原为真值）。一个占位符可能代表一整台主机名或完整标识（如 jdboxsz-<ip>、app.example.com-<ip>:8080 都被整体替换为一个 [IPV4_n]）：不要补任何前缀/后缀、不要拆分、不要把编号当成 IP 末段或其它真实字段；占位符编号只是本地掩码序号，与真实值没有任何数值关系。严禁剥掉占位符只保留编号、或把编号拼进主机名/标识符（如把 183.131.35.94 写成 sz-64、把 app-[IPV4_n] 写成 app-123）——这类写法无法还原，会把错误值展示给用户。给文件/目录命名时不要引用占位符或其编号（如 ipv4_41），用语义字段（如 zid、日期）命名。"
+  "[sensitive-filter] 形如 {{KIND_ab12cd34}} 的文本是真实值的本地脱敏占位符（占位符字符集不含 0/1/8/9，示例本身不是占位符；KIND 为 SECRET/IPV4/HOST/EMAIL/PHONE/IDCARD/BANKCARD 之一；{{HOST_...}} 代表完整主机名，{{IPV4_...}} 代表 IP 地址）。请在回复和工具参数中一律原样使用占位符：工具执行前会自动还原为真实值，回复展示前也会还原。不要要求核实、不要用示例或猜测值替代、不要改写/拆分/加前后缀或改变大小写；也不要为了绕过脱敏对真实主机名、IP、路径等做字符替换（如把点换成 D）、编码或重组——需要区分对象时直接使用对应的完整占位符。给文件/目录命名时不要使用占位符或其编号，改用语义字段（如日期）。"
+
+const B32 = "abcdefghijklmnopqrstuvwxyz234567"
+let sfKeyCache: { path: string; key: Buffer } | null = null
+
+// 读取并校验密钥文件：返回有效密钥内容；文件不存在返回 null；其余异常明确抛出（fail-closed）
+function readKeyFile(p: string): Buffer | null {
+  let r: Buffer
+  try {
+    r = readFileSync(p)
+  } catch (e: any) {
+    if (e && e.code === "ENOENT") return null
+    throw new Error(`[sensitive-filter] 无法读取 HMAC 密钥文件 ${p}: ${e && (e.message || e)}`)
+  }
+  if (r.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(r.toString("utf8"))) {
+    throw new Error(`[sensitive-filter] HMAC 密钥文件损坏或格式无效: ${p} (需为 64 位十六进制字符串)；请删除该文件后重试或修正 SF_KEY_FILE`)
+  }
+  return Buffer.from(r)
+}
+
+// 密钥文件（SF_KEY_FILE 可覆盖；默认系统临时目录）：同机同用户下插件/CLI/代理共享，
+// 保证同一值在不同进程、不同批次得到同一占位符。仅在确实不存在时初始化：
+// 先在同目录写完整密钥并 fsync，再原子发布到最终路径（不覆盖既有密钥）；无法读取/创建/内容无效时明确报错。
+function loadSfKey(): Buffer {
+  const p = process.env.SF_KEY_FILE || join(tmpdir(), "sensitive_filter_key")
+  if (sfKeyCache && sfKeyCache.path === p) return sfKeyCache.key
+  let raw = readKeyFile(p)
+  if (!raw) {
+    const hex = randomBytes(32).toString("hex")
+    const dir = dirname(p)
+    try { mkdirSync(dir, { recursive: true }) }
+    catch (e: any) { throw new Error(`[sensitive-filter] 无法创建 HMAC 密钥目录 ${dir}: ${e && (e.message || e)}`) }
+    const tmp = join(dir, `.sensitive_filter_key.${process.pid}.${randomBytes(6).toString("hex")}.tmp`)
+    let fd: number | null = null
+    try {
+      fd = openSync(tmp, "wx", 0o600)
+      writeSync(fd, hex, null, "utf8")
+      fsyncSync(fd)
+      closeSync(fd)
+      fd = null
+      try {
+        linkSync(tmp, p) // 原子发布：目标已存在则失败，绝不覆盖
+        raw = Buffer.from(hex, "utf8")
+      } catch (e: any) {
+        if (!e || e.code !== "EEXIST") throw new Error(`[sensitive-filter] 无法发布 HMAC 密钥文件 ${p}: ${e && (e.message || e)}`)
+        raw = readKeyFile(p)
+        if (!raw) throw new Error(`[sensitive-filter] HMAC 密钥文件并发创建失败或损坏: ${p}`)
+      }
+    } catch (e: any) {
+      if (e && String(e.message || "").includes("[sensitive-filter]")) throw e
+      throw new Error(`[sensitive-filter] 无法创建 HMAC 密钥文件 ${p}: ${e && (e.message || e)}`)
+    } finally {
+      if (fd !== null) { try { closeSync(fd) } catch { /* ignore */ } }
+      try { unlinkSync(tmp) } catch { /* ignore */ }
+    }
+  }
+  sfKeyCache = { path: p, key: raw }
+  return raw
+}
+
+function makeToken(kind: string, value: string): string {
+  const k = kind.toUpperCase()
+  const digest = createHmac("sha256", loadSfKey()).update(k + "\0" + value, "utf8").digest()
+  let out = ""
+  let bits = 0
+  let val = 0
+  for (const byte of digest) {
+    val = (val << 8) | byte
+    bits += 8
+    while (bits >= 5 && out.length < HASH_LEN) {
+      bits -= 5
+      out += B32[(val >>> bits) & 31]
+    }
+    val &= bits > 0 ? (1 << bits) - 1 : 0
+    if (out.length >= HASH_LEN) break
+  }
+  return "{{" + k + "_" + out + "}}"
+}
 
 // opencode 插件加载约束：模块顶层每个导出值必须是函数（getLegacyPlugins 遍历 Object.values(mod)，
 // 数组/对象导出直接抛 "Plugin export is not a function"，具名函数导出会被误当插件实例调用）。
@@ -107,9 +205,9 @@ function collectPartSlots(p: any, slots: Slot[]): void {
 
 // ---------- 还原：token → 真值（读 os.tmpdir() 映射文件，按 mtime 新者优先） ----------
 
-// 一次扫描得到三张表（tok→值 供还原、值→tok 供跨批次复用编号、各类别最大编号供分配）。
+// 一次扫描得到 tok→值（供还原与磁盘哈希碰撞复核），按 mtime 新者优先。
 // 缓存键 = 文件数:最新 mtime —— 新写 map 后自动失效重扫。
-type MapScan = { tok2val: Map<string, string>; val2tok: Map<string, string>; maxByCat: Record<string, number> }
+type MapScan = { tok2val: Map<string, string> }
 let scanCache: { key: string; scan: MapScan } | null = null
 
 function scanMaps(): MapScan {
@@ -127,10 +225,9 @@ function scanMaps(): MapScan {
   const key = `${dir}:${files.length}:${newest}`
   if (scanCache?.key === key) return scanCache.scan
   const tok2val = new Map<string, string>()
-  const val2tok = new Map<string, string>()
-  const maxByCat: Record<string, number> = {}
-  const tokRe = /^\[([A-Z][A-Z0-9]*)_(\d+)\]$/  // 类别名可含数字（IPV4）
-  // tokens 是双向字典：{[CAT_n]: 原值, 原值: [CAT_n], 类别描述: [CAT_n]}。
+  // 新格式 {{KIND_hash10}} 与旧格式 [KIND_n] 都识别（旧格式仅用于入站还原旧会话里的占位符）
+  const tokRe = /^(?:\{\{[A-Z][A-Z0-9]*_[a-z2-7]{10}\}\}|\[[A-Z][A-Z0-9]*_\d+\])$/
+  // tokens 是双向字典：{占位符: 原值, 原值: 占位符}。
   // 按 mtime 降序先到先得（同键冲突时新文件胜出）。
   files.sort((a, b) => b.m - a.m)
   for (const f of files) {
@@ -140,23 +237,12 @@ function scanMaps(): MapScan {
       for (const [k, v] of Object.entries(tokens)) {
         const ks = typeof k === "string" ? k : ""
         const vs = typeof v === "string" ? v : ""
-        const kTok = tokRe.exec(ks)
-        const vTok = tokRe.exec(vs)
-        if (kTok) {
-          if (!tok2val.has(ks)) tok2val.set(ks, vs)
-          maxByCat[kTok[1]] = Math.max(maxByCat[kTok[1]] ?? 0, Number(kTok[2]))
-        }
-        if (vTok) {
-          if (!tok2val.has(vs)) tok2val.set(vs, ks)
-          maxByCat[vTok[1]] = Math.max(maxByCat[vTok[1]] ?? 0, Number(vTok[2]))
-        }
-        // 原值 → 占位符（供 renumber 跨批次复用编号，避免同值每请求换号后旧号失联）
-        if (kTok && vs && !vTok && !val2tok.has(vs)) val2tok.set(vs, ks)
-        if (vTok && ks && !kTok && !val2tok.has(ks)) val2tok.set(ks, vs)
+        if (tokRe.test(ks) && !tok2val.has(ks)) tok2val.set(ks, vs)
+        if (tokRe.test(vs) && !tok2val.has(vs)) tok2val.set(vs, ks)
       }
     } catch { /* 坏文件跳过 */ }
   }
-  const scan = { tok2val, val2tok, maxByCat }
+  const scan = { tok2val }
   scanCache = { key, scan }
   return scan
 }
@@ -171,11 +257,12 @@ const auditedMissing = new Set<string>()
 function rehydrate(text: string): string {
   if (!text || !TOKEN_HAS.test(text)) return text
   return text.replace(TOKEN_ANY, (t) => {
-    const v = tokenLookup().get(t)
+    const key = canonicalToken(t)
+    const v = tokenLookup().get(key)
     if (v !== undefined) return v
-    if (!auditedMissing.has(t)) {
-      auditedMissing.add(t)
-      console.error(`[sensitive-filter] 未映射占位符 ${t} 保持原样（映射可能已过期/被清理；如需还原用 CLI --restore）`)
+    if (!auditedMissing.has(key)) {
+      auditedMissing.add(key)
+      console.error(`[sensitive-filter] 未映射占位符 ${key} 保持原样（映射可能已过期/被清理；如需还原用 CLI --restore）`)
     }
     return t
   })
@@ -248,8 +335,8 @@ function ipv4Ok(s: string): boolean {
 }
 
 function hostOk(s: string): boolean {
-  // 主机名内嵌 IPv4（如 jdboxsz-<ip>）整体掩码前，按末尾 IP 复用 ipv4Ok 的私网豁免策略。
-  // 背景：只掩 IP 会留下可读前缀 + 编号（形如 jdboxsz-[IPV4_n]），模型会把它缩写成 "sz-64" 这类
+  // 主机名内嵌 IPv4（如 host-<ip>）整体掩码前，按末尾 IP 复用 ipv4Ok 的私网豁免策略。
+  // 背景：只掩 IP 会留下可读前缀 + 编号（形如 host-[IPV4_n]），模型会把它缩写成 "srv-64" 这类
   // 伪主机名，且无占位符可还原。整段掩码从根上消除可比对的锚点。
   const m = /(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s)
   return m ? ipv4Ok(m[1]) : true
@@ -258,7 +345,7 @@ function hostOk(s: string): boolean {
 // ---- C 层规则 ----
 // 顺序即优先级：先命中的 span 占位，后续类别跳过重叠区域。
 // 元组: [类别名, 正则, 校验函数|null, 要掩码的 group 序号]
-const CATS: [string, RegExp, ((s: string) => boolean) | null, number][] = [
+const CATS: [string, RegExp, ((s: string) => boolean) | null, number, string?][] = [
   ["secret", /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, null, 0],
   ["secret", /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, null, 0],  // JWT
   // sk/pk 前缀：短横线（OpenAI/DeepSeek sk-...）+ 下划线（Stripe sk_live_、cline sk_...）
@@ -299,7 +386,7 @@ const CATS: [string, RegExp, ((s: string) => boolean) | null, number][] = [
   ["phone", /(?<!\d)1[3-9]\d{9}(?!\d)/g, null, 0],
   ["bankcard", /(?<!\d)\d{16,19}(?!\d)/g, luhnOk, 0],
   ["email", /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, null, 0],
-  ["ipv4", /(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_.]*(?:-[A-Za-z0-9_.]+)*-(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?![\d.])/g, hostOk, 0],  // host-<ip> 整体掩码（防模型缩写为 sz-64 类伪名）
+  ["ipv4", /(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_.]*(?:-[A-Za-z0-9_.]+)*-(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?![\d.])/g, hostOk, 0, "HOST"],  // host-<ip> 整体掩码为 {{HOST_*}}：语义为完整主机名（非 IP 地址）
   ["ipv4", /(?<![\d.])(?<![A-Za-z0-9]\/)((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d.])/g, ipv4Ok, 0],
 ]
 
@@ -320,23 +407,23 @@ function warnShortValue(v: string): void {
   }
 }
 
-function buildCats(): [string, RegExp, ((s: string) => boolean) | null, number][] {
+function buildCats(): [string, RegExp, ((s: string) => boolean) | null, number, string?][] {
   const vals = (process.env.SF_MASK_VALUES || "").split(",").map((s) => s.trim()).filter(Boolean)
   const keys = (process.env.SF_MASK_KEYS || "").split(",").map((s) => s.trim()).filter(Boolean)
-  const cats: [string, RegExp, ((s: string) => boolean) | null, number][] = []
+  const cats: [string, RegExp, ((s: string) => boolean) | null, number, string?][] = []
   for (const v of vals) {
     if (v.length < 4) { warnShortValue(v); continue }
-    // 插到最前：用户显式配置优先级最高；\w 边界防子串误命中（如 1111 命中 111111）
-    cats.push(["secret", new RegExp(`(?<![\\w])(?:${escapeRe(v)})(?![\\w])`, "g"), null, 0])
+    // 插到最前：用户显式配置优先级最高；ASCII 词字符边界防子串误命中（如 1111 命中 111111），与 Python 端一致
+    cats.push(["secret", new RegExp(`(?<![A-Za-z0-9_])(?:${escapeRe(v)})(?![A-Za-z0-9_])`, "g"), null, 0])
   }
   if (!vals.length && !keys.length) return CATS
-  for (const [cat, re, valid, grp] of CATS) {
+  for (const [cat, re, valid, grp, kind] of CATS) {
     if (keys.length && grp === 1 && re.source.includes("passw(?:or)?d")) {
       // 识别条件：含键名关键词且 grp==1 的恰是两条键名赋值规则（URL userinfo 等 grp==1 规则不含关键词，不受影响）
       const alt = keys.map((k) => escapeRe(k)).join("|")
-      cats.push([cat, new RegExp(re.source.replace("(?:passw(?:or)?d|", `(?:passw(?:or)?d|${alt}|`), re.flags), valid, grp])
+      cats.push([cat, new RegExp(re.source.replace("(?:passw(?:or)?d|", `(?:passw(?:or)?d|${alt}|`), re.flags), valid, grp, kind])
     } else {
-      cats.push([cat, re, valid, grp])
+      cats.push([cat, re, valid, grp, kind])
     }
   }
   return cats
@@ -346,26 +433,32 @@ function buildCats(): [string, RegExp, ((s: string) => boolean) | null, number][
 
 class Session {
   taken: [number, number][] = []  // 已掩码区间
-  mapping: Record<string, string> = {}  // 原值 -> [TOKEN]（仅存本地，绝不外发）
+  mapping: Record<string, string> = {}  // 原值 -> 占位符（仅存本地，绝不外发）
   counts: Record<string, number> = {}
+  claimed: Record<string, string> = {}  // 占位符 -> 原值（同批次哈希碰撞探测）
 
   free(s: number, e: number): boolean {
     return !this.taken.some(([ts, te]) => s < te && ts < e)
   }
 
-  take(s: number, e: number, cat: string, value: string): void {
+  take(s: number, e: number, cat: string, value: string, kind?: string): void {
     this.taken.push([s, e])
     if (!(value in this.mapping)) {
-      let idx = 0
-      for (const v of Object.values(this.mapping)) if (v.startsWith(`[${cat.toUpperCase()}_`)) idx++
-      this.mapping[value] = `[${cat.toUpperCase()}_${idx + 1}]`
+      const k = (kind || cat).toUpperCase()
+      let tok = makeToken(k, value)
+      let salt = 1
+      while (this.claimed[tok] !== undefined && this.claimed[tok] !== value) {
+        tok = makeToken(k, value + "\0" + salt++)
+      }
+      this.claimed[tok] = value
+      this.mapping[value] = tok
     }
     this.counts[cat] = (this.counts[cat] || 0) + 1
   }
 }
 
 function cLayer(text: string, sess: Session, enabled: Set<string>): void {
-  for (const [cat, re, valid, grp] of buildCats()) {
+  for (const [cat, re, valid, grp, kind] of buildCats()) {
     if (!enabled.has(cat)) continue
     for (const m of text.matchAll(re)) {
       const val = m[grp] as string | undefined
@@ -377,7 +470,7 @@ function cLayer(text: string, sess: Session, enabled: Set<string>): void {
       // （旧 indexOf 对"值==关键词"会定位到前缀关键词，导致关键词被掩码、真值暴露）
       const s = grp === 0 ? m.index! : m.indices![grp][0]
       const e = grp === 0 ? s + val.length : m.indices![grp][1]
-      if (sess.free(s, e)) sess.take(s, e, cat, val)
+      if (sess.free(s, e)) sess.take(s, e, cat, val, kind)
     }
   }
 }
@@ -501,16 +594,20 @@ function enabledSet(): Set<string> {
   return new Set([...allCats].filter((c) => !skip.has(c)))
 }
 
-// 按 sess.taken spans 重建原文并分配全局唯一编号；不用字符串 replace（会误伤文本里已有的旧字面 token）
-// boundaries：各 slot 在 original 中的区间（拼接分隔符不在任何区间内）。可跨行的规则（PEM、JSON
-// 数组值等）会把 slot 间分隔符整体吞进 span → 拆回时分段数错乱触发 fail-closed 误阻断。传
-// boundaries 时把跨界 span 裁到各 slot 区间内：分隔符必然存活，各子区间作为独立值掩码/映射/还原
-// （还原语义为子区间真值，不会还原出跨 slot 拼接值）。
+// 从占位符文本（新格式 {{KIND_hash10}} 或旧格式 [KIND_n]）提取类别名，无法识别时回退 SECRET。
+function tokenKind(tok: string): string {
+  const m = /^\{\{([A-Z][A-Z0-9]*)_[a-z2-7]{10}\}\}$/.exec(tok || "") || /^\[([A-Z][A-Z0-9]*)_\d+\]$/.exec(tok || "")
+  return m ? m[1] : "SECRET"
+}
+
+// 按 sess.taken spans 重建原文并分配确定性占位符 {{KIND_hash10}}：同值恒同占位符，跨批次/跨进程稳定，
+// 再做一次全局唯一性复核；不再维护全局递增编号（旧格式仅兼容还原）。
+// boundaries：各 slot 在 original 中的区间。可跨行的规则（PEM、JSON 数组值等）会把 slot 间分隔符
+// 整体吞进 span → 拆回时分段数错乱触发 fail-closed 误阻断；传 boundaries 时把跨界 span 裁到各 slot
+// 区间内：分隔符必然存活，各子区间作为独立值掩码/映射/还原。
 function renumber(sess: Session, original: string, boundaries?: Array<[number, number]>): { out: string; mapping: Record<string, string> } {
-  const { tok2val, val2tok, maxByCat: base } = scanMaps()
+  const { tok2val } = scanMaps()
   const newMapping: Record<string, string> = {}
-  const assigned: Record<string, string> = {}  // 本次批量内 同值同号：sess.taken 每个 span 一条记录，
-  // 若逐个 span 分配编号，同一值出现 N 次会拿到 N 个只剩最后一个进映射的编号 → 模型看到的前 N-1 个编号无映射可还原
   const spans: Array<[number, number, string | undefined]> = sess.taken.flatMap(([s, e]) => {
     const oldTok = sess.mapping[original.slice(s, e)]
     if (!boundaries) return [[s, e, oldTok]] as Array<[number, number, string | undefined]>
@@ -518,24 +615,21 @@ function renumber(sess: Session, original: string, boundaries?: Array<[number, n
       .filter(([bs, be]) => bs < e && s < be)  // 与该 slot 区间相交的子区间（不含区间外的分隔符）
       .map(([bs, be]) => [Math.max(s, bs), Math.min(e, be), oldTok] as [number, number, string | undefined])
   })
+  const valTok: Record<string, string> = {}
+  // 批次内 + 磁盘已有映射统一查重，极稀有哈希碰撞时加盐（与 proxy renumberGlobal 一致）；
+  // 旧格式映射只用于入站还原，新出站始终按新类别确定性生成
+  const claimed: Record<string, string> = {}
+  for (const [t, v] of tok2val) claimed[t] = v
   const segs = spans.map(([s, e, oldTok]) => {
     const val = original.slice(s, e)
-    let newTok = assigned[val]
+    let newTok = valTok[val]
     if (!newTok) {
-      // 跨批次复用：同值若已有映射编号则沿用（避免同值每请求换号，旧号随映射清理失联）
-      const cand = val2tok.get(val)
-      if (cand && tok2val.get(cand) === val) newTok = cand  // 反向一致才复用，防跨文件歧义
-    }
-    if (!newTok) {
-      const mm = /^\[([A-Z][A-Z0-9]*)_(\d+)\]$/.exec(oldTok || "")  // 类别名可含数字（IPV4）
-      newTok = oldTok
-      if (mm) {
-        const cat = mm[1]
-        if (!(cat in base)) base[cat] = 0
-        base[cat]++
-        newTok = `[${cat}_${base[cat]}]`
-      }
-      if (newTok) assigned[val] = newTok
+      const k = tokenKind(oldTok || "")
+      newTok = makeToken(k, val)
+      let salt = 1
+      while (claimed[newTok] !== undefined && claimed[newTok] !== val) newTok = makeToken(k, val + "\0" + salt++)
+      claimed[newTok] = val
+      valTok[val] = newTok
     }
     newMapping[val] = newTok
     return [s, e, newTok] as [number, number, string]
@@ -824,19 +918,34 @@ async function rehydrateToolEventV2(event: any): Promise<void> {
 //   正常回复里只有极少数帧会被扣（延迟约一个 delta），其余立即透传。
 // ================================================================
 
-// 占位符前缀：左方括号 + 大写字母/数字/下划线（占位符全为大写，形如「类别_序号」）
-// 需宽松到能匹配「分类名被切开」的前缀（如 [IP、[SEC），否则跨帧撕裂识别不出来；
+// 占位符前缀：新格式 {{KIND_...（双花括号 + 字母/数字/下划线）或旧格式 [KIND_...（左方括号 + 大写/数字/下划线）
+// 需宽松到能匹配「分类名被切开」的前缀（如 {{SEC、{{SECRET_ab），否则跨帧撕裂识别不出来；
 // SSE_MAX_TAIL 保证不会长期扣住普通文本（超过即释放）。
 const SSE_PARTIAL = /\[[A-Z0-9_]{0,32}$/
+// 新格式合法前缀：{{ + 可选空白 + 字母/数字/下划线 + 可选「空白 + 单个 }」+ 可选尾随空白。
+// 允许末尾单个 } 以接住 }} 被帧边界拆成两半（如 {{HOST_xxx} + }）；完整 {{...}} 不匹配。
+const SSE_PARTIAL_NEW = /^\{\{\s*[A-Za-z0-9_]*\s*\}?\s*$/
 const SSE_MAX_TAIL = 32            // 半截占位符的最大长度（超过就不可能是占位符前缀，立即释放）
 const SSE_MAX_BUF = 4 * 1024 * 1024 // 单流缓冲上限，超限直接透传（防无界增长）
 
 // 值尾部是"疑似未完成的占位符前缀"时返回其长度（扣留多少），否则 0
 function ssePartialLen(s: string): number {
+  // 新格式：从最后一个 "{{" 起未出现 "}}" 且仍是合法前缀
+  const lb = s.lastIndexOf("{{")
+  if (lb >= 0 && s.length - lb <= SSE_MAX_TAIL && s.indexOf("}}", lb) < 0 && SSE_PARTIAL_NEW.test(s.slice(lb))) return s.length - lb
+  // 旧格式：从最后一个 "[" 起未出现 "]"
   const li = s.lastIndexOf("[")
-  if (li < 0 || s.length - li > SSE_MAX_TAIL) return 0
-  if (s.indexOf("]", li) >= 0) return 0
-  return SSE_PARTIAL.test(s.slice(li)) ? s.length - li : 0
+  if (li >= 0 && s.length - li <= SSE_MAX_TAIL && s.indexOf("]", li) < 0 && SSE_PARTIAL.test(s.slice(li))) return s.length - li
+  // 末尾单个 "{"：可能是 "{{" 的前半，下一帧续上（只检查当前尾部，不受前文已有 "}}" 影响）
+  if (s.endsWith("{")) return 1
+  return 0
+}
+
+// 帧内是否可能出现占位符/半截占位符：快速路径用（其余帧逐字节透传）
+function frameMayHaveToken(frame: string): boolean {
+  if (frame.indexOf("[") >= 0 || frame.indexOf("{{") >= 0) return true
+  // JSON 字符串值以单个 "{" 结尾（如 "content":"abc{"）→ 下一帧可能续上 "{"
+  return /\{"\s*[,}\]]/.test(frame)
 }
 
 function walkStrings(node: any, cb: (v: string, path: string[]) => string, path: string[] = []): void {
@@ -897,12 +1006,41 @@ function sseBuildFrame(lines: string[], lineIndex: number, obj: any): string {
   return out.join("\n")
 }
 
-type SseHeld = { obj: any; lines: string[]; lineIndex: number; path: string[]; head: string; partial: string }
+// 待续槽：按「逻辑输出标识 + 字符串字段路径」隔离保存。逻辑输出标识取响应中的 item_id/output_index/
+// content_index（Responses 事件）或 choices[i].index（Chat Completions）；缺失时退化为公共槽 ""。
+type SsePartialSlot = { path: string[]; slot: string; head: string; partial: string }
+type SseHeldFrame = { obj: any; lines: string[]; lineIndex: number; partials: SsePartialSlot[] }
+
+function sseSlotKey(obj: any, path: string[]): string {
+  const top = path[0]
+  if (top === "choices" && Array.isArray(obj?.choices)) {
+    const idx = obj.choices[Number(path[1])]?.index
+    return "chat:" + (idx ?? path[1] ?? "0")
+  }
+  if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+    const id = obj.item_id ?? obj.output_index ?? obj.call_id ?? obj.index
+    if (id !== undefined && id !== null && String(id) !== "") {
+      const ci = obj.content_index
+      return "resp:" + String(id) + (ci !== undefined && ci !== null ? ":" + String(ci) : "")
+    }
+  }
+  return ""
+}
+
+// 该帧是否是同槽的增量续接事件（delta）；非增量事件（done/completed 等）不消费待续槽
+function sseIsDelta(obj: any, path: string[]): boolean {
+  if (Array.isArray(obj?.choices)) {
+    const ch = obj.choices[Number(path[1])]
+    return !!(ch && ch.delta && typeof ch.delta === "object")
+  }
+  if (typeof obj?.type === "string") return obj.type.endsWith(".delta") || obj.type.includes("delta")
+  return true // 无 type 的裸 JSON 流按路径续接
+}
 
 // 流式还原器（纯字符串进出，便于单测；不依赖流 API）
 class SseRehydrator {
   private pending = ""
-  private held: SseHeld | null = null
+  private held: SseHeldFrame[] = []
   rewrites = 0
 
   // 推入一段已解码文本，返回"现在可以安全发出去"的文本
@@ -911,10 +1049,10 @@ class SseRehydrator {
     if (this.pending.length > SSE_MAX_BUF) {
       const all = this.pending
       this.pending = ""
-      return this.release() + all // 超限：已扣帧吐出 + 其余原样透传
+      return this.releaseAll() + all // 超限：已扣帧吐出 + 其余原样透传
     }
     let out = ""
-    // 帧边界兼容 LF 与 CRLF：反向代理/网关可能把换行规范成 \r\n，只认 "\n\n" 会导致
+    // 帧边界兼容 LF 与 CRLF：反向代理/网关可能把换行规范成 CRLF，只认空行分隔会导致
     // 一帧都切不出来（整段缓冲到流结束才吐 + 完全不还原）
     for (;;) {
       const m = /\r?\n\r?\n/.exec(this.pending)
@@ -932,7 +1070,7 @@ class SseRehydrator {
     const rest = this.pending
     this.pending = ""
     // onFrame 可能又扣下 rest（rest 自身以半截占位符结尾），故最后再 release 一次
-    return (rest ? this.onFrame(rest) : "") + this.release()
+    return (rest ? this.onFrame(rest) : "") + this.releaseAll()
   }
 
   // 还原全部字符串字段后按原帧结构回写
@@ -945,72 +1083,83 @@ class SseRehydrator {
     return sseBuildFrame(lines, lineIndex, obj)
   }
 
-  private release(): string {
-    const h = this.held
-    this.held = null
-    if (!h) return ""
-    // 放弃拼接（流结束/本帧非延续）：把半截文本原样带回，绝不丢字节
-    setAtPath(h.obj, h.path, h.head + h.partial)
-    return this.rebuild(h.lines, h.lineIndex, h.obj)
+  private releaseAll(): string {
+    const hs = this.held
+    this.held = []
+    let out = ""
+    for (const f of hs) {
+      for (const h of f.partials) setAtPath(f.obj, h.path, h.head + h.partial)
+      out += this.rebuild(f.lines, f.lineIndex, f.obj)
+    }
+    return out
   }
 
-  // 找一个以"疑似未完成占位符前缀"结尾的字符串字段
-  private findPartial(obj: any): { path: string[]; head: string; partial: string } | null {
-    const box: { v: { path: string[]; head: string; partial: string } | null } = { v: null }
+  // 找一帧中所有以"疑似未完成占位符前缀"结尾的字符串字段
+  private findAllPartials(obj: any): SsePartialSlot[] {
+    const list: SsePartialSlot[] = []
     walkStrings(obj, (v, path) => {
-      if (box.v) return v
       const pl = ssePartialLen(v)
-      if (pl > 0) box.v = { path, head: v.slice(0, v.length - pl), partial: v.slice(v.length - pl) }
+      if (pl > 0) list.push({ path, slot: sseSlotKey(obj, path), head: v.slice(0, v.length - pl), partial: v.slice(v.length - pl) })
       return v
     })
-    return box.v
+    return list
   }
 
   private onFrame(frame: string): string {
-    // 快速路径：无被扣帧且帧内没有左方括号 → 不可能含占位符，逐字节透传（省 CPU，也保证无占位符流字节不变）
-    if (!this.held && frame.indexOf("[") < 0) return frame
+    // 快速路径：无被扣帧且帧内没有左方括号/双花括号 → 不可能含占位符，逐字节透传
+    if (!this.held.length && !frameMayHaveToken(frame)) return frame
     const p = sseParseFrame(frame)
-    if (!p) return this.release() + frame // 非 JSON 帧（结束哨兵/event 行等）：先冲出被扣帧再原样透传
+    if (!p) return this.releaseAll() + frame // 非 JSON 帧（结束哨兵/event 行等）：先冲出被扣帧再原样透传
     const obj = p.obj
+    const keyOf = (slot: string, path: string[]) => slot + "|" + JSON.stringify(path)
+    const curPartials = new Map<string, SsePartialSlot>()
+    let out = ""
 
-    if (this.held) {
-      const prev = getAtPath(obj, this.held.path)
-      if (typeof prev === "string") {
-        // 本帧同路径续上了 → 拼接后还原；被扣帧（其字段已剥掉半截）先发出
-        const held = this.held
-        const out = this.rebuild(held.lines, held.lineIndex, held.obj)
-        const combined = held.partial + prev
+    // 1) 处理已有待续帧：按逻辑输出标识匹配。同槽增量 → 拼接；同槽非增量（done/completed 等）→ 把半截文本放回旧帧并释放该槽；
+    //    其它输出交错 → 保持待续。
+    const kept: SseHeldFrame[] = []
+    for (const f of this.held) {
+      const remaining: SsePartialSlot[] = []
+      for (const h of f.partials) {
+        const frameSlot = sseSlotKey(obj, h.path)
+        if (frameSlot !== h.slot) { remaining.push(h); continue }
+        const cur = getAtPath(obj, h.path)
+        if (typeof cur !== "string") { remaining.push(h); continue } // 本帧同槽但无该字段（如 content/reasoning 交错）：继续等待
+        setAtPath(f.obj, h.path, h.head) // 旧帧只保留已完整的前缀部分
+        if (!sseIsDelta(obj, h.path)) {
+          setAtPath(f.obj, h.path, h.head + h.partial) // 非增量帧：半截文本原样放回旧帧，不丢字节
+          continue
+        }
+        const combined = h.partial + cur
         const pl = ssePartialLen(combined)
         if (pl > 0) {
-          // 仍未完成：本帧继续扣住，半截文本累积
           const head = combined.slice(0, combined.length - pl)
-          setAtPath(obj, held.path, head)
-          this.held = { obj, lines: p.lines, lineIndex: p.lineIndex, path: held.path, head, partial: combined.slice(combined.length - pl) }
-          return out
+          const np: SsePartialSlot = { path: h.path, slot: h.slot, head, partial: combined.slice(combined.length - pl) }
+          curPartials.set(keyOf(np.slot, np.path), np)
+          setAtPath(obj, h.path, head)
+        } else {
+          // 只写回 combined，由 rebuild() 统一 rehydrate 一次
+          setAtPath(obj, h.path, combined)
         }
-        setAtPath(obj, held.path, rehydrate(combined))
-        this.held = null
-        return out + this.rebuild(p.lines, p.lineIndex, obj)
       }
-      // 本帧没有同路径内容 → 不是延续，被扣帧原样冲出，再按新帧处理
-      const out = this.release()
-      const tail = this.findPartial(obj)
-      if (tail) {
-        setAtPath(obj, tail.path, tail.head)
-        this.held = { obj, lines: p.lines, lineIndex: p.lineIndex, path: tail.path, head: tail.head, partial: tail.partial }
-        return out
-      }
-      return out + this.rebuild(p.lines, p.lineIndex, obj)
+      if (remaining.length) kept.push({ obj: f.obj, lines: f.lines, lineIndex: f.lineIndex, partials: remaining })
+      else out += this.rebuild(f.lines, f.lineIndex, f.obj)
     }
 
-    const tail = this.findPartial(obj)
-    if (tail) {
-      // 扣帧：暂不发出，等下一帧续上（已剥掉半截文本，留在 head）
-      setAtPath(obj, tail.path, tail.head)
-      this.held = { obj, lines: p.lines, lineIndex: p.lineIndex, path: tail.path, head: tail.head, partial: tail.partial }
-      return ""
+    // 2) 当前帧中其它字段若出现新的半截前缀（未被上面续接的），按槽登记
+    for (const t of this.findAllPartials(obj)) {
+      const k = keyOf(t.slot, t.path)
+      if (curPartials.has(k)) continue
+      setAtPath(obj, t.path, t.head)
+      curPartials.set(k, { path: t.path, slot: t.slot, head: t.head, partial: t.partial })
     }
-    return this.rebuild(p.lines, p.lineIndex, obj)
+    if (curPartials.size) {
+      kept.push({ obj, lines: p.lines, lineIndex: p.lineIndex, partials: [...curPartials.values()] })
+    } else {
+      out += this.rebuild(p.lines, p.lineIndex, obj)
+    }
+    this.held = kept
+    return out
   }
 }
 
@@ -1075,7 +1224,19 @@ async function rehydrateHttpResponseV2(event: any): Promise<void> {
     let txt = ""
     try { txt = await res.clone().text() } catch { return }
     if (!txt || !TOKEN_HAS.test(txt)) return
-    const fixed = rehydrate(txt)
+    // JSON 响应：先解析再递归还原字符串字段，最后由 JSON.stringify 统一转义（真值含换行/引号/反斜杠也安全）；
+    // 普通文本响应才走原文替换。解析失败按普通文本兜底。
+    let fixed: string
+    if (/json/i.test(ct)) {
+      try {
+        const data = JSON.parse(txt)
+        fixed = JSON.stringify(deepRehydrate(data))
+      } catch {
+        fixed = rehydrate(txt)
+      }
+    } else {
+      fixed = rehydrate(txt)
+    }
     if (fixed === txt) return
     // 还原后 body 长度变了：必须剔除 content-length，否则客户端按旧长度截断/挂起。
     // res.text() 返回的是已解码文本，若原响应带 content-encoding(gzip/br) 还留着该头，
@@ -1176,5 +1337,9 @@ export default Object.assign(
     renumber,
     SseRehydrator,
     sseRehydrateStream,
+    sseSlotKey,
+    makeToken,
+    tokenKind,
+    canonicalToken,
   },
 )

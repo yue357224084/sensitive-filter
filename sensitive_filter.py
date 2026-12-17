@@ -11,14 +11,18 @@ gitleaks / betterleaks：已安装则补充扫描密钥格式（betterleaks 优�
   python sensitive_filter.py --selftest
 """
 import argparse
+import base64
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -47,6 +51,110 @@ def load_dotenv() -> None:
 
 
 load_dotenv()
+
+
+# ---------------------------------------------------------------- 占位符格式（{{KIND_xxxxxxxxxx}}，参考 magpie Privacy masking）
+# HMAC-SHA256 → 10 位小写 base32；同值跨批次/跨进程稳定，无法由占位符反推低熵真值（IP/手机号）。
+# 旧格式 [KIND_n] 仅保留还原兼容（旧 map 里的历史会话占位符仍可还原）。
+_HASH_LEN = 10
+_SF_KEY_CACHE = {"path": None, "key": None}
+_TOKEN_RE = re.compile(r"^(?:\{\{[A-Z][A-Z0-9]*_[a-z2-7]{10}\}\}|\[(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\])$")
+# 还原兼容：占位符内部空白与大小写变化（与插件/代理 TOKEN_ANY/canonicalToken 对齐）
+_TOKEN_STRIP_RE = re.compile(
+    r"\{\{\s*[A-Za-z][A-Za-z0-9_]*_[a-z2-7]{10}\s*\}\}"
+    r"|\[\s*(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\s*\]",
+    re.IGNORECASE,
+)
+
+
+def _canonical_token(t: str) -> str:
+    s = re.sub(r"\s+", "", t)
+    if s.startswith("{{"):
+        body = s[2:-2]
+        i = body.rfind("_")
+        if i < 0:
+            return s
+        return "{{" + body[:i].upper() + "_" + body[i + 1:].lower() + "}}"
+    return s.upper()
+
+
+def _read_key_file(p: str):
+    """读取并校验密钥文件：返回有效密钥内容，不存在返回 None，其余异常明确抛出。"""
+    try:
+        with open(p, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise RuntimeError(f"[sensitive-filter] 无法读取 HMAC 密钥文件 {p}: {e}") from e
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        text = ""
+    if len(raw) != 64 or len(text) != 64 or any(c not in "0123456789abcdefABCDEF" for c in text):
+        raise RuntimeError(
+            f"[sensitive-filter] HMAC 密钥文件损坏或格式无效: {p} (需为 64 位十六进制字符串)；请删除该文件后重试或修正 SF_KEY_FILE")
+    return raw
+
+
+def _load_sf_key() -> bytes:
+    p = os.environ.get("SF_KEY_FILE") or os.path.join(tempfile.gettempdir(), "sensitive_filter_key")
+    if _SF_KEY_CACHE["path"] == p and _SF_KEY_CACHE["key"] is not None:
+        return _SF_KEY_CACHE["key"]
+
+    raw = _read_key_file(p)
+    if raw is None:
+        # 仅在确实不存在时初始化：先在同目录写完整密钥并 fsync，再原子发布到最终路径（不覆盖既有密钥）
+        hexkey = secrets.token_hex(32).encode("ascii")
+        d = os.path.dirname(p) or "."
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError as e:
+            raise RuntimeError(f"[sensitive-filter] 无法创建 HMAC 密钥目录 {d}: {e}") from e
+        tmp = os.path.join(d, f".sensitive_filter_key.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+        fd = None
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                fd = None
+                f.write(hexkey)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                os.link(tmp, p)  # 原子发布：目标已存在则失败，绝不覆盖
+            except FileExistsError:
+                raw = _read_key_file(p)
+                if raw is None:
+                    raise RuntimeError(f"[sensitive-filter] HMAC 密钥文件并发创建失败或损坏: {p}")
+            except OSError as e:
+                raise RuntimeError(f"[sensitive-filter] 无法原子发布 HMAC 密钥文件 {p}: {e}") from e
+            if raw is None:
+                raw = hexkey
+        except RuntimeError:
+            raise
+        except OSError as e:
+            raise RuntimeError(f"[sensitive-filter] 无法创建 HMAC 密钥文件 {p}: {e}") from e
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    key = raw
+    _SF_KEY_CACHE["path"] = p
+    _SF_KEY_CACHE["key"] = key
+    return key
+
+
+def make_token(kind: str, value: str) -> str:
+    k = str(kind).upper()
+    digest = hmac.new(_load_sf_key(), (k + "\0" + value).encode("utf-8"), hashlib.sha256).digest()
+    out = base64.b32encode(digest).decode("ascii").lower()[:_HASH_LEN]
+    return "{{" + k + "_" + out + "}}"
 
 # ---------------------------------------------------------------- 校验算法
 
@@ -97,10 +205,10 @@ def ipv4_ok(s: str) -> bool:
 
 
 def host_ok(s: str) -> bool:
-    """主机名内嵌 IPv4（如 jdboxsz-<ip>）整体掩码前，按末尾 IP 复用 ipv4_ok 的私网豁免策略。
+    """主机名内嵌 IPv4（如 host-<ip>）整体掩码前，按末尾 IP 复用 ipv4_ok 的私网豁免策略。
 
-    背景：只掩 IP 会留下可读前缀 + 编号（形如 jdboxsz-[IPV4_n]），模型会把它缩写成
-    "sz-64" 这类伪主机名，且无占位符可还原。整段掩码从根上消除可比对的锚点。
+    背景：只掩 IP 会留下可读前缀 + 编号（形如 host-[IPV4_n]），模型会把它缩写成
+    "srv-64" 这类伪主机名，且无占位符可还原。整段掩码从根上消除可比对的锚点。
     返回 False 时不掩码（主机名内的私网 IP 与独立私网 IP 同策略），其后 ipv4 规则同样跳过。
     """
     m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})$", s)
@@ -148,7 +256,7 @@ _CATS = [
     ("phone", r"(?<!\d)1[3-9]\d{9}(?!\d)", None, 0),
     ("bankcard", r"(?<!\d)\d{16,19}(?!\d)", luhn_ok, 0),
     ("email", r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", None, 0),
-    ("ipv4", r"(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_.]*(?:-[A-Za-z0-9_.]+)*-(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?![\d.])", host_ok, 0),  # host-<ip> 整体掩码
+    ("ipv4", r"(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_.]*(?:-[A-Za-z0-9_.]+)*-(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?![\d.])", host_ok, 0, "HOST"),  # host-<ip> 整体掩码为 {{HOST_*}}：完整主机名语义（非 IP 地址）
     ("ipv4", r"(?<![\d.])(?<![A-Za-z0-9]\/)((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d.])", ipv4_ok, 0),
 ]
 
@@ -177,40 +285,54 @@ def _build_cats() -> list:
         if len(v) < 4:
             _warn_short_value(v)
             continue
-        # 插到最前：用户显式配置优先级最高；\w 边界防子串误命中（如 1111 命中 111111）
-        cats.append(("secret", rf"(?<![\w])(?:{re.escape(v)})(?![\w])", None, 0))
+        # 插到最前：用户显式配置优先级最高；ASCII 词字符边界防子串误命中（如 1111 命中 111111），与 JS 端一致
+        cats.append(("secret", rf"(?<![A-Za-z0-9_])(?:{re.escape(v)})(?![A-Za-z0-9_])", None, 0))
     if not vals and not keys:
         return list(_CATS)
-    for cat, pattern, valid, grp in _CATS:
+    for item in _CATS:
+        cat, pattern, valid, grp = item[0], item[1], item[2], item[3]
+        kind = item[4] if len(item) > 4 else None
         if keys and grp == 1 and "passw(?:or)?d" in pattern:
             # 识别条件：含键名关键词且 grp==1 的恰是两条键名赋值规则（URL userinfo 等 grp==1 规则不含关键词，不受影响）
             alt = "|".join(re.escape(k) for k in keys)
             pattern = pattern.replace("(?:passw(?:or)?d|", f"(?:passw(?:or)?d|{alt}|", 1)
-        cats.append((cat, pattern, valid, grp))
+        if kind:
+            cats.append((cat, pattern, valid, grp, kind))
+        else:
+            cats.append((cat, pattern, valid, grp))
     return cats
 
 
 class Session:
-    """一次脱敏运行的共享状态：已占位区间、值->token 映射、计数。"""
+    """一次脱敏运行的共享状态：已占位区间、值->占位符映射、计数。"""
 
     def __init__(self):
         self.taken = []          # [(start, end)] 已掩码区间
-        self.mapping = {}        # 原值 -> [TOKEN]（仅存本地，绝不外发）
+        self.mapping = {}        # 原值 -> 占位符（仅存本地，绝不外发）
         self.counts = {}
+        self.claimed = {}        # 占位符 -> 原值（同批次哈希碰撞探测）
 
     def free(self, s, e):
         return not any(s < te and ts < e for ts, te in self.taken)
 
-    def take(self, s, e, cat, value):
+    def take(self, s, e, cat, value, kind=None):
         self.taken.append((s, e))
         if value not in self.mapping:
-            idx = sum(1 for v in self.mapping.values() if v.startswith(f"[{cat.upper()}_"))
-            self.mapping[value] = f"[{cat.upper()}_{idx + 1}]"
+            k = str(kind or cat).upper()
+            tok = make_token(k, value)
+            salt = 1
+            while tok in self.claimed and self.claimed[tok] != value:
+                tok = make_token(k, value + "\0" + str(salt))
+                salt += 1
+            self.claimed[tok] = value
+            self.mapping[value] = tok
         self.counts[cat] = self.counts.get(cat, 0) + 1
 
 
 def c_layer(text: str, sess: Session, enabled: set):
-    for cat, pattern, valid, grp in _build_cats():
+    for item in _build_cats():
+        cat, pattern, valid, grp = item[0], item[1], item[2], item[3]
+        kind = item[4] if len(item) > 4 else None
         if cat not in enabled:
             continue
         for m in re.finditer(pattern, text):
@@ -225,7 +347,7 @@ def c_layer(text: str, sess: Session, enabled: set):
                 continue  # 环境变量引用 / <TOKEN> 占位符
             s, e = m.span(grp)
             if sess.free(s, e):
-                sess.take(s, e, cat, val)
+                sess.take(s, e, cat, val, kind)
 
 
 def _find_scanner() -> str | None:
@@ -369,11 +491,12 @@ def do_restore(text: str, map_path: str, force: bool = False) -> str:
                 f"内容 {digest[:8]})；内容若已被修改过且确认映射来源无误, 加 --force\n")
             raise SystemExit(1)
         sys.stderr.write("[警告] 内容与映射不配对, 已按 --force 跳过校验\n")
-    for val, tok in sorted(((k, v) for k, v in data["tokens"].items()
-                            if re.match(r"\[(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\]", v)),
-                           key=lambda kv: -len(kv[1])):
-        text = text.replace(tok, val)
-    return text
+    tok2val = {}
+    for val, tok in (data.get("tokens") or {}).items():
+        if isinstance(val, str) and isinstance(tok, str) and _TOKEN_RE.match(tok):
+            tok2val[_canonical_token(tok)] = val
+    return _TOKEN_STRIP_RE.sub(
+        lambda m: tok2val.get(_canonical_token(m.group(0)), m.group(0)), text)
 
 
 def run_selftest() -> int:
@@ -399,7 +522,7 @@ def run_selftest() -> int:
     out, sess, _ = mask_text(sample, {c for c, *_ in _CATS}, use_gitleaks=False)
 
     def has(v, cat):
-        return sess.mapping.get(v, "").startswith("[" + cat + "_")
+        return bool(re.match(r"^\{\{" + cat + r"_[a-z2-7]{10}\}\}$", sess.mapping.get(v, "")))
 
     checks = [
         ("phone 掩码", fake_phone not in out and has(fake_phone, "PHONE")),
@@ -411,8 +534,8 @@ def run_selftest() -> int:
         ("email 掩码", fake_mail not in out and has(fake_mail, "EMAIL")),
         ("ipv4 掩码", fake_ip not in out and has(fake_ip, "IPV4")),
         ("luhn 不通过保留", "12345678901234567" in out),
-        ("idcard/bankcard 不重复掩码", out.count("[IDCARD_") == 1 and out.count("[BANKCARD_") == 1),
-        ("🔴 值==关键词: 值掩码/关键词保留", '"password"' not in out and "password:" in out and not re.search(r"\[SECRET_\d+\]:", out) and has("password", "SECRET")),
+        ("idcard/bankcard 不重复掩码", out.count("{{IDCARD_") == 1 and out.count("{{BANKCARD_") == 1),
+        ("🔴 值==关键词: 值掩码/关键词保留", '"password"' not in out and "password:" in out and not re.search(r"\{\{SECRET_[a-z2-7]{10}\}\}:", out) and has("password", "SECRET")),
         ("还原闭环", do_restore(out, str(save_map(sess.mapping, out, None))) == sample),
     ]
 
@@ -424,7 +547,7 @@ def run_selftest() -> int:
             os.environ.pop(k, None)
 
         def has_in(s, v, c):
-            return s.mapping.get(v, "").startswith("[" + c + "_")
+            return bool(re.match(r"^\{\{" + c + r"_[a-z2-7]{10}\}\}$", s.mapping.get(v, "")))
 
         priv_ip = "192" + ".168" + ".1" + ".1"
         o1, s1, _ = mask_text(f"gw {priv_ip}", {c for c, *_ in _CATS}, use_gitleaks=False)
@@ -458,16 +581,16 @@ def run_selftest() -> int:
         ("SF_MASK_KEYS 自定义键掩值/键保留(pss=abc123)", keys_masked),
     ]
 
-    # host-<ip> 整体掩码（防模型把 jdboxsz-<ip> 整体掩码后缩写成 "sz-64" 这类无映射伪名）
+    # host-<ip> 整体掩码（防模型把 host-<ip> 整体掩码后缩写成 "srv-64" 这类无映射伪名）
     pub_ip = "203" + ".0" + ".113" + ".9"   # RFC 5737 文档段
-    hostname = "jdboxsz-" + pub_ip
+    hostname = "host-" + pub_ip
     h_out, h_sess, _ = mask_text("node " + hostname, {c for c, *_ in _CATS}, use_gitleaks=False)
     priv_host = "host-" + "192" + ".168" + ".1" + ".1"
     ph_out, _, _ = mask_text("h " + priv_host, {c for c, *_ in _CATS}, use_gitleaks=False)
     checks += [
         ("host-<ip> 整体掩码(不留可缩写的可读前缀)",
-         hostname not in h_out and "jdboxsz-" not in h_out and h_out.startswith("node [IPV4_")
-         and h_sess.mapping.get(hostname, "").startswith("[IPV4_")),
+         hostname not in h_out and "host-" not in h_out and bool(re.match(r"^node \{\{HOST_[a-z2-7]{10}\}\}$", h_out))
+         and bool(re.match(r"^\{\{HOST_[a-z2-7]{10}\}\}$", h_sess.mapping.get(hostname, "")))),
         ("私网 host-<ip> 同独立 IP 策略豁免", priv_host in ph_out),
     ]
     ok = True

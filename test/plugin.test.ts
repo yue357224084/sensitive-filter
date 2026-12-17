@@ -20,6 +20,8 @@ const {
   rehydrate,
   saveMap,
   tokenLookup,
+  makeToken,
+  canonicalToken,
 } = SensitiveFilterPlugin as any
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -185,15 +187,13 @@ describe("掩码核心（内联）", () => {
     const { sample, validId, card, phone, skKey, jwt, email, ip, pwVal } = paritySample()
     const { out, sess } = maskText(sample, allCats(), false)
     // 全部类别按 C 层顺序编号
-    expect(out).toContain(T("SECRET", 1))   // PEM
-    expect(out).toContain(T("SECRET", 2))   // JWT
-    expect(out).toContain(T("SECRET", 3))   // sk 前缀
-    expect(out).toContain(T("SECRET", 4))   // password 赋值
-    expect(out).toContain(T("IDCARD", 1))
-    expect(out).toContain(T("PHONE", 1))
-    expect(out).toContain(T("BANKCARD", 1))
-    expect(out).toContain(T("EMAIL", 1))
-    expect(out).toContain(T("IPV4", 1))
+    // 新格式 {{KIND_hash10}}：类别语义明确，同值跨批次稳定
+    expect(out.match(/\{\{SECRET_[a-z2-7]{10}\}\}/g)).toHaveLength(4) // PEM/JWT/sk/password
+    expect(out).toMatch(/\{\{IDCARD_[a-z2-7]{10}\}\}/)
+    expect(out).toMatch(/\{\{PHONE_[a-z2-7]{10}\}\}/)
+    expect(out).toMatch(/\{\{BANKCARD_[a-z2-7]{10}\}\}/)
+    expect(out).toMatch(/\{\{EMAIL_[a-z2-7]{10}\}\}/)
+    expect(out).toMatch(/\{\{IPV4_[a-z2-7]{10}\}\}/)
     // 原值不再出现
     expect(out).not.toContain(validId)
     expect(out).not.toContain(card)
@@ -216,10 +216,10 @@ describe("掩码核心（内联）", () => {
   test("SF_ONLY/SF_SKIP: 类别开关生效", () => {
     const { sample } = paritySample()
     const onlyPhone = maskText(sample, new Set(["phone"]), false)
-    expect(onlyPhone.out).toContain(T("PHONE", 1))
-    expect(onlyPhone.out).not.toContain(T("EMAIL", 1))
+    expect(onlyPhone.out).toMatch(/\{\{PHONE_[a-z2-7]{10}\}\}/)
+    expect(onlyPhone.out).not.toMatch(/\{\{EMAIL_[a-z2-7]{10}\}\}/)
     const noSecret = maskText(sample, new Set([...allCats()].filter((c) => c !== "secret")), false)
-    expect(noSecret.out).not.toContain(T("SECRET", 1))
+    expect(noSecret.out).not.toMatch(/\{\{SECRET_[a-z2-7]{10}\}\}/)
   })
 
   test("二次过闸幂等（核心层）", () => {
@@ -234,21 +234,21 @@ describe("掩码核心（内联）", () => {
     for (const [kw, val] of [["password", "password"], ["secret", "secret"], ["api_key", "api_key"]] as const) {
       const text = `${kw}: "${val}"`
       const { out, sess } = maskText(text, new Set(["secret"]), false)
-      expect(sess.mapping[val]).toMatch(/^\[SECRET_\d+\]$/)  // 值被掩码
+      expect(sess.mapping[val]).toMatch(/^\{\{SECRET_[a-z2-7]{10}\}\}$/)  // 值被掩码
       expect(out).not.toContain(`"${val}"`)                   // 引号包裹的值不残留
       expect(out).toContain(`${kw}:`)                         // 关键词保留（未被掩码）
     }
   })
 
-  test("新规则: host-<ip> 整体掩码（防模型缩写成 sz-64 类伪名）", () => {
-    // 只掩 IP 时模型看到 "jdboxsz-183.131.35.94"，会缩成 "sz-64"：无占位符、无法还原。
-    // 整段掩码后连可读前缀都不给模型，从根上消除缩写的锚点。
+  test("新规则: host-<ip> 整体掩码为 {{HOST_*}}（语义明确是主机名，非 IP 地址）", () => {
+    // magpie Privacy masking 式：类别名说明语义（HOST≠IPV4），随机哈希后缀无可缩写锚点；
+    // 同值稳定占位符支撑跨工具关联，无需模型还原真实结构。
     const pub = "203.0.113." + "9"          // RFC 5737 文档段（不豁免）
-    const name = "jdboxsz-" + pub
+    const name = "host-" + pub
     const { out, sess } = maskText("node " + name + " load 59", allCats(), false)
-    expect(out).toMatch(/^node \[IPV4_\d+\] load 59$/)
-    expect(out).not.toContain("jdboxsz-")
-    expect(sess.mapping[name]).toMatch(/^\[IPV4_\d+\]$/)
+    expect(out).toMatch(/^node \{\{HOST_[a-z2-7]{10}\}\} load 59$/)
+    expect(out).not.toContain("host-")
+    expect(sess.mapping[name]).toMatch(/^\{\{HOST_[a-z2-7]{10}\}\}$/)
     // 多级/多段前缀、ssh 形式、端口后缀一并覆盖
     const multi = "app.example.com-" + pub + ":8080"
     expect(maskText("x " + multi, allCats(), false).out).not.toContain("app.example.com-")
@@ -280,9 +280,9 @@ describe("掩码核心（内联）", () => {
     expect(out).not.toContain("b389:111111111")
     expect(out).toContain("socks5://")  // 协议保留
     expect(out).toContain(":20001")
-    expect(sess.mapping["b389:111111111"]).toMatch(/^\[SECRET_\d+\]$/)
+    expect(sess.mapping["b389:111111111"]).toMatch(/^\{\{SECRET_[a-z2-7]{10}\}\}$/)
     // JSON 引号键: "apiKey": "sk_..." 整值被掩
-    expect(out).toMatch(/"apiKey": "\[SECRET_\d+\]"/)
+    expect(out).toMatch(/"apiKey": "\{\{SECRET_[a-z2-7]{10}\}\}"/)
     expect(out).not.toContain(skUnderscore)
     // 前缀族
     expect(out).not.toContain("sk_live_a1B2c3D4e5")
@@ -320,14 +320,56 @@ describe("掩码核心（内联）", () => {
     expect(out).not.toContain("ghsample123456")
     expect(out).not.toContain("csXXXX12345678")
     // 标量: 键保留、值被掩
-    expect(out).toMatch(/"accessSecret": "\[SECRET_\d+\]"/)
-    expect(out).toMatch(/"gitToken": "\[SECRET_\d+\]"/)
-    expect(out).toMatch(/"clientSecret": "\[SECRET_\d+\]"/)
+    expect(out).toMatch(/"accessSecret": "\{\{SECRET_[a-z2-7]{10}\}\}"/)
+    expect(out).toMatch(/"gitToken": "\{\{SECRET_[a-z2-7]{10}\}\}"/)
+    expect(out).toMatch(/"clientSecret": "\{\{SECRET_[a-z2-7]{10}\}\}"/)
     // 数组: 括号内整段掩成一个 token, 键与外括号结构保留
-    expect(out).toMatch(/"password": \[SECRET_\d+\]/)
-    expect(out).toMatch(/"syspw": \[SECRET_\d+\]/)
+    expect(out).toMatch(/"password": \{\{SECRET_[a-z2-7]{10}\}\}/)
+    expect(out).toMatch(/"syspw": \{\{SECRET_[a-z2-7]{10}\}\}/)
     // 负例保留
     expect(out).toContain('"updatedAt": "2026-01-01T00:00:00Z"')
+  })
+})
+
+describe("新占位符格式（magpie Privacy masking 式：{{KIND_hash10}}）", () => {
+  test("确定性、HOST 与 IPV4 语义区分、跨批次同值同占位符、不可由占位符猜出真值", () => {
+    const ip = "203.0.113." + "77"
+    const host = "jdboxsz-" + ip
+    const tIp = makeToken("IPV4", ip)
+    const tHost = makeToken("HOST", host)
+    expect(tIp).toMatch(/^\{\{IPV4_[a-z2-7]{10}\}\}$/)
+    expect(tHost).toMatch(/^\{\{HOST_[a-z2-7]{10}\}\}$/)
+    expect(tHost).not.toContain(ip.slice(-2)) // 后缀与真值无任何数值关系
+    const r1 = maskText("ip " + ip + " host " + host, allCats(), false)
+    expect(r1.out).toBe("ip " + tIp + " host " + tHost)
+    expect(r1.sess.mapping[ip]).toBe(tIp)
+    expect(r1.sess.mapping[host]).toBe(tHost)
+    // 新批次同值得到完全相同的占位符（不依赖映射文件/编号递增）
+    const r2 = maskText("again " + ip + " " + host, allCats(), false)
+    expect(r2.out).toBe("again " + tIp + " " + tHost)
+    // 嵌套主机名（多级前缀 + 端口）同属 HOST 类
+    const multi = "app.example.com-" + ip + ":8080"
+    const r3 = maskText("x " + multi, allCats(), false)
+    expect(r3.out).toMatch(/^x \{\{HOST_[a-z2-7]{10}\}\}:8080$/)
+  })
+
+  test("rehydrate 容忍大小写与花括号内空白；新格式映射可还原", () => {
+    const tok = makeToken("PHONE", realPhone)
+    writeMap(mapPath, [[tok, realPhone]])
+    const body = tok.slice(2, -2)
+    const us = body.lastIndexOf("_")
+    const spaced = "{{ " + body.slice(0, us).toLowerCase() + "_" + body.slice(us + 1).toUpperCase() + " }}"
+    expect(rehydrate("call " + spaced + " end")).toBe("call " + realPhone + " end")
+    expect(canonicalToken(spaced)).toBe(tok)
+    // 新格式未映射占位符保持原样
+    const unknown = "{{EMAIL_aaaaaaaaaa}}"
+    expect(rehydrate(unknown)).toBe(unknown)
+  })
+
+  test("旧格式 [KIND_n] 映射仍可还原（向后兼容历史会话）", () => {
+    const legacy = T("PHONE", 77)
+    writeMap(mapPath, [[legacy, realPhone]])
+    expect(rehydrate("old " + legacy)).toBe("old " + realPhone)
   })
 })
 
@@ -350,11 +392,11 @@ describe("新前缀 14 条（HuggingFace/Google/PyPI/age/GitLab/Slack/Stripe/Vau
     ["rubygems", "rubygems_" + "a1b2c3d4e5f6".repeat(4).slice(0, 48)],
   ]
   for (const [name, val] of cases) {
-    test(`前缀 ${name}: 值掩码为 [SECRET_n]`, () => {
+    test(`前缀 ${name}: 值掩码为 {{SECRET_hash}}`, () => {
       const { out, sess } = maskText(name + "=" + val + "\n", secretOnly(), false)
-      expect(sess.mapping[val]).toMatch(/^\[SECRET_\d+\]$/)
+      expect(sess.mapping[val]).toMatch(/^\{\{SECRET_[a-z2-7]{10}\}\}$/)
       expect(out).not.toContain(val)
-      expect(out).toMatch(/\[SECRET_\d+\]/)
+      expect(out).toMatch(/\{\{SECRET_[a-z2-7]{10}\}\}/)
     })
   }
 })
@@ -412,11 +454,11 @@ describe("钩子级 e2e（掩码→还原闭环 / fail-closed）", () => {
   })
 
   test("text.complete: 回复展示前还原占位符", async () => {
-    const out: any = { text: "host is " + ipTokFull + " key " + secTok + " unknown [" + "IPV4" + "_99] stays" }
+    const out: any = { text: "host is " + ipTokFull + " key " + secTok + " unknown [" + "IPV4" + "_987654] stays" }
     await plugin["experimental.text.complete"]({} as any, out)
     expect(out.text).toContain(fakeIp)
     expect(out.text).toContain(fakeSec)
-    expect(out.text).toContain("[" + "IPV4" + "_99]")
+    expect(out.text).toContain("[" + "IPV4" + "_987654]")
   })
 
   test("tool.execute.before: 工具执行前深还原嵌套 args", async () => {
@@ -432,6 +474,38 @@ describe("钩子级 e2e（掩码→还原闭环 / fail-closed）", () => {
     expect(out.system[0]).not.toContain(fakeIp)
     const last = out.system[out.system.length - 1]
     expect(String(last)).toContain("sensitive-filter")
+    expect(last).toContain("{{IPV4_...}}")
+    // 示例 {{NAME_ab12cd34}} 含 0/1，不会匹配真实占位符正则，也不会被还原
+    expect(last).not.toMatch(/\{\{[A-Z][A-Z0-9]*_[a-z2-7]{10}\}\}/)
+    expect(last).not.toMatch(/\b(?:\d{1,3}\.){3}\d{1,3}\b/)
+    for (const rule of ["原样使用占位符", "工具执行前会自动还原", "字符替换", "完整占位符", "语义字段"]) {
+      expect(last).toContain(rule)
+    }
+  }, 30000)
+
+  test("V2: 四种上下文钩子、三种 system 形状与 V1 注入相同指令", async () => {
+    const v1: any = { system: [] }
+    await plugin["experimental.chat.system.transform"]({}, v1)
+    const hooks = new Map<string, any>()
+    const dispose = await (SensitiveFilterPlugin as any).setup({
+      session: { hook: async (name, fn) => { hooks.set(name, fn) } },
+      tool: { hook: async () => {} },
+      event: { async *subscribe() {} },
+    })
+    try {
+      for (const name of ["context", "compaction", "generate", "title"]) {
+        expect(typeof hooks.get(name)).toBe("function")
+        for (const system of [["Existing system"], [{ type: "text", text: "Existing system" }], []]) {
+          const event: any = { system: [...system], messages: [] }
+          await hooks.get(name)(event)
+          expect(event.system.slice(0, -1)).toEqual(system)
+          const last = event.system.at(-1)
+          expect(last).toEqual(typeof system[0] === "string" ? v1.system[0] : { type: "text", text: v1.system[0] })
+        }
+      }
+    } finally {
+      dispose()
+    }
   }, 30000)
 
   test("二次过闸幂等：transform 跑两遍结果不变", async () => {
@@ -458,6 +532,40 @@ describe("钩子级 e2e（掩码→还原闭环 / fail-closed）", () => {
     }
     expect(threw).toBe(true)
   }, 30000)
+
+  test("SF-07 V2 非流式 JSON 响应：真值含换行/引号/反斜杠时仍输出合法 JSON", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sf_json_resp_"))
+    const prevDir = process.env.SF_MAP_DIR
+    process.env.SF_MAP_DIR = dir
+    try {
+      const tok = "{{SECRET_" + "abcdefghij" + "}}"
+      const special = "line1\nline2 \"q\" \ end"
+      writeFileSync(join(dir, "sensitive_filter_map_jsonresp.json"), JSON.stringify({
+        source_sha256: "x", tokens: { [tok]: special, [special]: tok },
+      }), "utf8")
+      const hooks = new Map<string, any>()
+      const dispose = await (SensitiveFilterPlugin as any).setup({
+        session: { hook: async (n: string, fn: any) => { hooks.set(n, fn) } },
+        tool: { hook: async () => {} },
+        event: { async *subscribe() {} },
+      })
+      try {
+        const event: any = { response: new Response(JSON.stringify({ text: "key=" + tok, nested: { v: [tok] } }), { headers: { "content-type": "application/json" } }) }
+        await hooks.get("http.response")(event)
+        expect(event.response.headers.get("content-length")).toBeNull()
+        const text = await event.response.text()
+        const parsed = JSON.parse(text)
+        expect(parsed.text).toBe("key=" + special)
+        expect(parsed.nested.v[0]).toBe(special)
+      } finally {
+        dispose()
+      }
+    } finally {
+      if (prevDir === undefined) delete process.env.SF_MAP_DIR
+      else process.env.SF_MAP_DIR = prevDir
+      try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+  })
 
   afterAll(() => {
     try { unlinkSync(hookMap) } catch {}

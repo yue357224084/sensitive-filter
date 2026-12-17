@@ -7,11 +7,11 @@
 //   cat 文件 | node sensitive-filter.mjs
 //   node sensitive-filter.mjs --restore 文件 --map 映射.json
 //   node sensitive-filter.mjs --selftest
-import { createHash } from "node:crypto"
+import { createHash, createHmac, randomBytes } from "node:crypto"
 import { spawnSync } from "node:child_process"
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync,
-  statSync, unlinkSync, writeFileSync,
+  chmodSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
+  rmSync, statSync, unlinkSync, writeFileSync, writeSync,
 } from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -34,6 +34,102 @@ function loadDotEnv() {
   }
 }
 loadDotEnv()
+
+// ---------------------------------------------------------------- 占位符格式（{{KIND_xxxxxxxxxx}}，参考 magpie Privacy masking）
+// HMAC-SHA256 → 10 位小写 base32；同值跨批次/跨进程稳定，无法由占位符反推低熵真值（IP/手机号）。
+// 旧格式 [KIND_n] 仅保留还原兼容（旧 map 里的历史会话占位符仍可还原）。
+const HASH_LEN = 10
+const B32 = "abcdefghijklmnopqrstuvwxyz234567"
+let sfKeyCache = null
+
+// 读取并校验密钥文件：返回有效密钥内容；文件不存在返回 null；其余异常明确抛出（fail-closed）
+function readKeyFile(p) {
+  let r
+  try {
+    r = readFileSync(p)
+  } catch (e) {
+    if (e && e.code === "ENOENT") return null
+    throw new Error(`[sensitive-filter] 无法读取 HMAC 密钥文件 ${p}: ${e && (e.message || e)}`)
+  }
+  if (r.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(r.toString("utf8"))) {
+    throw new Error(`[sensitive-filter] HMAC 密钥文件损坏或格式无效: ${p} (需为 64 位十六进制字符串)；请删除该文件后重试或修正 SF_KEY_FILE`)
+  }
+  return Buffer.from(r)
+}
+
+// 密钥文件（SF_KEY_FILE 可覆盖；默认系统临时目录）：同机同用户下插件/CLI/代理共享，
+// 保证同一值在不同进程、不同批次得到同一占位符。仅在确实不存在时初始化：
+// 先在同目录写完整密钥并 fsync，再原子发布到最终路径（不覆盖既有密钥）；无法读取/创建/内容无效时明确报错。
+function loadSfKey() {
+  const p = process.env.SF_KEY_FILE || path.join(os.tmpdir(), "sensitive_filter_key")
+  if (sfKeyCache && sfKeyCache.path === p) return sfKeyCache.key
+  let raw = readKeyFile(p)
+  if (!raw) {
+    const hex = randomBytes(32).toString("hex")
+    const dir = path.dirname(p)
+    try { mkdirSync(dir, { recursive: true }) }
+    catch (e) { throw new Error(`[sensitive-filter] 无法创建 HMAC 密钥目录 ${dir}: ${e && (e.message || e)}`) }
+    const tmp = path.join(dir, `.sensitive_filter_key.${process.pid}.${randomBytes(6).toString("hex")}.tmp`)
+    let fd = null
+    try {
+      fd = openSync(tmp, "wx", 0o600)
+      writeSync(fd, hex, null, "utf8")
+      fsyncSync(fd)
+      closeSync(fd)
+      fd = null
+      try {
+        linkSync(tmp, p) // 原子发布：目标已存在则失败，绝不覆盖
+        raw = Buffer.from(hex, "utf8")
+      } catch (e) {
+        if (!e || e.code !== "EEXIST") throw new Error(`[sensitive-filter] 无法发布 HMAC 密钥文件 ${p}: ${e && (e.message || e)}`)
+        raw = readKeyFile(p)
+        if (!raw) throw new Error(`[sensitive-filter] HMAC 密钥文件并发创建失败或损坏: ${p}`)
+      }
+    } catch (e) {
+      if (e && String(e.message || "").includes("[sensitive-filter]")) throw e
+      throw new Error(`[sensitive-filter] 无法创建 HMAC 密钥文件 ${p}: ${e && (e.message || e)}`)
+    } finally {
+      if (fd !== null) { try { closeSync(fd) } catch { /* ignore */ } }
+      try { unlinkSync(tmp) } catch { /* ignore */ }
+    }
+  }
+  sfKeyCache = { path: p, key: raw }
+  return raw
+}
+
+function makeToken(kind, value) {
+  const k = String(kind).toUpperCase()
+  const digest = createHmac("sha256", loadSfKey()).update(k + "\0" + value, "utf8").digest()
+  let out = ""
+  let bits = 0
+  let val = 0
+  for (const byte of digest) {
+    val = (val << 8) | byte
+    bits += 8
+    while (bits >= 5 && out.length < HASH_LEN) {
+      bits -= 5
+      out += B32[(val >>> bits) & 31]
+    }
+    val &= bits > 0 ? (1 << bits) - 1 : 0
+    if (out.length >= HASH_LEN) break
+  }
+  return "{{" + k + "_" + out + "}}"
+}
+
+const TOKEN_RE = /^\{\{[A-Z][A-Z0-9]*_[a-z2-7]{10}\}\}$|^\[(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\]$/
+// 还原兼容：占位符内部空白与大小写变化（与插件/代理 TOKEN_ANY/canonicalToken 对齐）
+const TOKEN_STRIP_RE = /\{\{\s*[A-Za-z][A-Za-z0-9_]*_[a-z2-7]{10}\s*\}\}|\[\s*(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\s*\]/gi
+
+function canonicalToken(t) {
+  const s = t.replace(/\s+/g, "")
+  if (s.startsWith("{{")) {
+    const body = s.slice(2, -2)
+    const i = body.lastIndexOf("_")
+    if (i < 0) return s
+    return "{{" + body.slice(0, i).toUpperCase() + "_" + body.slice(i + 1).toLowerCase() + "}}"
+  }
+  return s.toUpperCase()
+}
 
 // ---------------------------------------------------------------- 校验算法
 
@@ -85,8 +181,8 @@ function ipv4Ok(s) {
 }
 
 function hostOk(s) {
-  // 主机名内嵌 IPv4（如 jdboxsz-<ip>）整体掩码前，按末尾 IP 复用 ipv4Ok 的私网豁免策略。
-  // 背景：只掩 IP 会留下可读前缀 + 编号（形如 jdboxsz-[IPV4_n]），模型会把它缩写成 "sz-64" 这类
+  // 主机名内嵌 IPv4（如 host-<ip>）整体掩码前，按末尾 IP 复用 ipv4Ok 的私网豁免策略。
+  // 背景：只掩 IP 会留下可读前缀 + 编号（形如 host-[IPV4_n]），模型会把它缩写成 "srv-64" 这类
   // 伪主机名，且无占位符可还原。整段掩码从根上消除可比对的锚点。
   const m = /(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s)
   return m ? ipv4Ok(m[1]) : true
@@ -136,7 +232,7 @@ const CATS = [
   ["phone", /(?<!\d)1[3-9]\d{9}(?!\d)/g, null, 0],
   ["bankcard", /(?<!\d)\d{16,19}(?!\d)/g, luhnOk, 0],
   ["email", /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, null, 0],
-  ["ipv4", /(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_.]*(?:-[A-Za-z0-9_.]+)*-(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?![\d.])/g, hostOk, 0],  // host-<ip> 整体掩码
+  ["ipv4", /(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_.]*(?:-[A-Za-z0-9_.]+)*-(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?![\d.])/g, hostOk, 0, "HOST"],  // host-<ip> 整体掩码为 {{HOST_*}}：完整主机名语义（非 IP 地址）
   ["ipv4", /(?<![\d.])(?<![A-Za-z0-9]\/)((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\d.])/g, ipv4Ok, 0],
 ]
 
@@ -164,17 +260,17 @@ function buildCats() {
   const cats = []
   for (const v of vals) {
     if (v.length < 4) { warnShortValue(v); continue }
-    // 插到最前：用户显式配置优先级最高；\w 边界防子串误命中（如 1111 命中 111111）
-    cats.push(["secret", new RegExp(`(?<![\\w])(?:${escapeRe(v)})(?![\\w])`, "g"), null, 0])
+    // 插到最前：用户显式配置优先级最高；ASCII 词字符边界防子串误命中（如 1111 命中 111111），与 Python 端一致
+    cats.push(["secret", new RegExp(`(?<![A-Za-z0-9_])(?:${escapeRe(v)})(?![A-Za-z0-9_])`, "g"), null, 0])
   }
   if (!vals.length && !keys.length) return CATS
-  for (const [cat, re, valid, grp] of CATS) {
+  for (const [cat, re, valid, grp, kind] of CATS) {
     if (keys.length && grp === 1 && re.source.includes("passw(?:or)?d")) {
       // 识别条件：含键名关键词且 grp==1 的恰是两条键名赋值规则（URL userinfo 等 grp==1 规则不含关键词，不受影响）
       const alt = keys.map(escapeRe).join("|")
-      cats.push([cat, new RegExp(re.source.replace("(?:passw(?:or)?d|", `(?:passw(?:or)?d|${alt}|`), re.flags), valid, grp])
+      cats.push([cat, new RegExp(re.source.replace("(?:passw(?:or)?d|", `(?:passw(?:or)?d|${alt}|`), re.flags), valid, grp, kind])
     } else {
-      cats.push([cat, re, valid, grp])
+      cats.push([cat, re, valid, grp, kind])
     }
   }
   return cats
@@ -185,27 +281,33 @@ function buildCats() {
 class Session {
   constructor() {
     this.taken = []      // [[start, end]] 已掩码区间
-    this.mapping = {}    // 原值 -> [TOKEN]（仅存本地，绝不外发）
+    this.mapping = {}    // 原值 -> 占位符（仅存本地，绝不外发）
     this.counts = {}
+    this.claimed = {}    // 占位符 -> 原值（同批次哈希碰撞探测）
   }
 
   free(s, e) {
     return !this.taken.some(([ts, te]) => s < te && ts < e)
   }
 
-  take(s, e, cat, value) {
+  take(s, e, cat, value, kind) {
     this.taken.push([s, e])
     if (!(value in this.mapping)) {
-      let idx = 0
-      for (const v of Object.values(this.mapping)) if (v.startsWith(`[${cat.toUpperCase()}_`)) idx++
-      this.mapping[value] = `[${cat.toUpperCase()}_${idx + 1}]`
+      const k = String(kind || cat).toUpperCase()
+      let tok = makeToken(k, value)
+      let salt = 1
+      while (this.claimed[tok] !== undefined && this.claimed[tok] !== value) {
+        tok = makeToken(k, value + "\0" + salt++)
+      }
+      this.claimed[tok] = value
+      this.mapping[value] = tok
     }
     this.counts[cat] = (this.counts[cat] || 0) + 1
   }
 }
 
 function cLayer(text, sess, enabled) {
-  for (const [cat, re, valid, grp] of buildCats()) {
+  for (const [cat, re, valid, grp, kind] of buildCats()) {
     if (!enabled.has(cat)) continue
     for (const m of text.matchAll(re)) {
       const val = m[grp]
@@ -213,11 +315,9 @@ function cLayer(text, sess, enabled) {
       if (valid && !valid(val)) continue
       if ([...val].every((c) => c === "*") || SKIP_VALUES.has(val.toLowerCase())) continue
       if (val.startsWith("${") || (val.startsWith("<") && val.endsWith(">"))) continue
-      // grp=0: 整段匹配即值；grp>0: d flag 的 m.indices 取捕获组绝对位置
-      // （旧 indexOf 对"值==关键词"会定位到前缀关键词，导致关键词被掩码、真值暴露）
       const s = grp === 0 ? m.index : m.indices[grp][0]
       const e = grp === 0 ? s + val.length : m.indices[grp][1]
-      if (sess.free(s, e)) sess.take(s, e, cat, val)
+      if (sess.free(s, e)) sess.take(s, e, cat, val, kind)
     }
   }
 }
@@ -369,12 +469,14 @@ function doRestore(text, mapPath, force = false) {
     }
     process.stderr.write("[警告] 内容与映射不配对, 已按 --force 跳过校验\n")
   }
-  const entries = Object.entries(data.tokens)
-    .filter(([, tok]) => /^\[(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\]$/.test(tok))
-    .sort((a, b) => b[1].length - a[1].length)
-  let out = text
-  for (const [val, tok] of entries) out = out.split(tok).join(val)
-  return out
+  const tok2val = new Map()
+  for (const [val, tok] of Object.entries(data.tokens || {})) {
+    if (typeof val === "string" && typeof tok === "string" && TOKEN_RE.test(tok)) tok2val.set(canonicalToken(tok), val)
+  }
+  return text.replace(TOKEN_STRIP_RE, (t) => {
+    const v = tok2val.get(canonicalToken(t))
+    return v !== undefined ? v : t
+  })
 }
 
 // ---------------------------------------------------------------- CLI
@@ -446,7 +548,7 @@ function runSelfTest() {
     "plain 12345678901234567 not-a-card\n" // Luhn 不通过,必须保留
   const { out, sess } = maskText(sample, new Set(CATS.map((c) => c[0])), false)
   const mapFile = saveMap(sess.mapping, out, null)
-  const has = (v, cat) => (sess.mapping[v] || "").startsWith("[" + cat + "_")
+  const has = (v, cat) => new RegExp("^\\{\\{" + cat + "_[a-z2-7]{10}\\}\\}$").test(sess.mapping[v] || "")
   const checks = [
     ["phone 掩码", !out.includes(fakePhone) && has(fakePhone, "PHONE")],
     ["idcard 掩码", !out.includes(validId) && has(validId, "IDCARD")],
@@ -457,14 +559,14 @@ function runSelfTest() {
     ["email 掩码", !out.includes(fakeMail) && has(fakeMail, "EMAIL")],
     ["ipv4 掩码", !out.includes(fakeIp) && has(fakeIp, "IPV4")],
     ["luhn 不通过保留", out.includes("12345678901234567")],
-    ["idcard/bankcard 不重复掩码", (out.match(/\[IDCARD_/g) || []).length === 1 && (out.match(/\[BANKCARD_/g) || []).length === 1],
-    ["🔴 值==关键词: 值掩码/关键词保留", !out.includes('"password"') && out.includes("password:") && !/\[SECRET_\d+\]:/.test(out) && has("password", "SECRET")],
+    ["idcard/bankcard 不重复掩码", (out.match(/\{\{IDCARD_[a-z2-7]{10}\}\}/g) || []).length === 1 && (out.match(/\{\{BANKCARD_[a-z2-7]{10}\}\}/g) || []).length === 1],
+    ["🔴 值==关键词: 值掩码/关键词保留", !out.includes('"password"') && out.includes("password:") && !/\{\{SECRET_[a-z2-7]{10}\}\}:/.test(out) && has("password", "SECRET")],
     ["还原闭环", doRestore(out, mapFile) === sample],
   ]
   // 新功能自检（独立小样本 + 临时 env，try/finally 恢复；上方主 sample 调用不受影响）
   const maskEnvKeys = ["SF_MASK_PRIVATE_IP", "SF_MASK_VALUES", "SF_MASK_KEYS"]
   const savedEnv = Object.fromEntries(maskEnvKeys.map((k) => [k, process.env[k]]))
-  const hasIn = (s, v, c) => (s.mapping[v] || "").startsWith("[" + c + "_")
+  const hasIn = (s, v, c) => new RegExp("^\\{\\{" + c + "_[a-z2-7]{10}\\}\\}$").test(s.mapping[v] || "")
   let privateExempt, privateMasked, valuesMasked, keysMasked
   try {
     for (const k of maskEnvKeys) delete process.env[k]
@@ -495,16 +597,16 @@ function runSelfTest() {
     ["SF_MASK_VALUES 自定义值掩码(777777→SECRET)", valuesMasked],
     ["SF_MASK_KEYS 自定义键掩值/键保留(pss=abc123)", keysMasked],
   )
-  // host-<ip> 整体掩码（防模型把 host-<ip> 整体掩码后缩写成 "sz-64" 这类无映射伪名）
+  // host-<ip> 整体掩码（防模型把 host-<ip> 整体掩码后缩写成 "srv-64" 这类无映射伪名）
   const pubIp = "203" + ".0" + ".113" + ".9" // RFC 5737 文档段
-  const hostname = "jdboxsz-" + pubIp
+  const hostname = "host-" + pubIp
   const h = maskText("node " + hostname, new Set(CATS.map((c) => c[0])), false)
   const privHost = "host-" + "192" + ".168" + ".1" + ".1"
   const ph = maskText("h " + privHost, new Set(CATS.map((c) => c[0])), false)
   checks.push(
     ["host-<ip> 整体掩码(不留可缩写的可读前缀)",
-      !h.out.includes(hostname) && !h.out.includes("jdboxsz-") && h.out.startsWith("node [IPV4_") &&
-      (h.sess.mapping[hostname] || "").startsWith("[IPV4_")],
+      !h.out.includes(hostname) && !h.out.includes("host-") && /^node \{\{HOST_[a-z2-7]{10}\}\}$/.test(h.out) &&
+      /^\{\{HOST_[a-z2-7]{10}\}\}$/.test(h.sess.mapping[hostname] || "")],
     ["私网 host-<ip> 同独立 IP 策略豁免", ph.out.includes(privHost)],
   )
   let ok = true
@@ -572,7 +674,7 @@ function enabledSet() {
   return new Set([...allCats].filter((c) => !skip.has(c)))
 }
 
-export { CATS, maskText, saveMap, enabledSet }
+export { CATS, maskText, saveMap, enabledSet, makeToken, TOKEN_RE }
 
 // 直接执行时跑 CLI；被 import 时不执行（proxy 以模块方式复用核心函数）。
 import { pathToFileURL } from "node:url"

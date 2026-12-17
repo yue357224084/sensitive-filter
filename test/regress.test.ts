@@ -11,12 +11,12 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import SensitiveFilterPlugin from "../opencode/plugins/sensitive-filter.ts"
-const { CATS, maskText, rehydrate, renumber, saveMap } = SensitiveFilterPlugin as any
+const { CATS, maskText, rehydrate, renumber, saveMap, makeToken } = SensitiveFilterPlugin as any
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..")
 
 const T = (c: string, n: number) => "[" + c + "_" + n + "]"
-const TOK_IPV4 = new RegExp("\\[IPV4_\\d+\\]")
+const TOK_IPV4 = /\{\{IPV4_[a-z2-7]{10}\}\}/
 const allCats = () => new Set(CATS.map((c: any) => c[0]))
 
 const realIp = "192.0.2." + "77"
@@ -80,8 +80,8 @@ describe("regress: ipv4 边界", () => {
     expect(out).not.toContain(urlIp)
     expect(out).toContain("socks5://")
     expect(out).toContain(":1080")
-    expect(out).toMatch(/\[SECRET_\d+\]/)
-    expect(out).toMatch(/\[IPV4_\d+\]/)
+    expect(out).toMatch(/\{\{SECRET_[a-z2-7]{10}\}\}/)
+    expect(out).toMatch(/\{\{IPV4_[a-z2-7]{10}\}\}/)
   })
 })
 
@@ -101,10 +101,10 @@ describe("regress: 键值规则不误伤代码", () => {
   test("真实键值仍被掩码：裸值 / JSON 引号值", () => {
     const pwVal = "hunter2" + "secret"
     const { sess: s1 } = maskText("password: " + pwVal, allCats(), false)
-    expect(s1.mapping[pwVal]).toMatch(/^\[SECRET_\d+\]$/)
+    expect(s1.mapping[pwVal]).toMatch(/^\{\{SECRET_[a-z2-7]{10}\}\}$/)
 
     const { sess: s2 } = maskText('{"token": "abc.def123"}', allCats(), false)
-    expect(s2.mapping["abc.def123"]).toMatch(/^\[SECRET_\d+\]$/)
+    expect(s2.mapping["abc.def123"]).toMatch(/^\{\{SECRET_[a-z2-7]{10}\}\}$/)
   })
 })
 
@@ -193,7 +193,7 @@ describe("SF_MASK_* 三功能（子进程隔离 env，py/mjs 行为一致）", (
     for (const r of [py(input), node(input)]) {
       expect(r.stdout).toContain(priv)
       expect(r.stdout).not.toContain(pub)
-      expect(r.stdout).toMatch(/\[IPV4_\d+\]/)
+      expect(r.stdout).toMatch(/\{\{IPV4_[a-z2-7]{10}\}\}/)
     }
     // SF_MASK_PRIVATE_IP=1：私网也掩码，py/mjs 一致
     for (const r of [py(input, { SF_MASK_PRIVATE_IP: "1" }), node(input, { SF_MASK_PRIVATE_IP: "1" })]) {
@@ -210,7 +210,7 @@ describe("SF_MASK_* 三功能（子进程隔离 env，py/mjs 行为一致）", (
     // 配置后：掩码为 SECRET，py/mjs 一致
     for (const r of [py("v " + lit, { SF_MASK_VALUES: lit }), node("v " + lit, { SF_MASK_VALUES: lit })]) {
       expect(r.stdout).not.toContain(lit)
-      expect(r.stdout).toMatch(/\[SECRET_\d+\]/)
+      expect(r.stdout).toMatch(/\{\{SECRET_[a-z2-7]{10}\}\}/)
     }
     // 过短值：忽略 + stderr 一次性告警
     const rp = py("v ab", { SF_MASK_VALUES: "ab" })
@@ -229,7 +229,7 @@ describe("SF_MASK_* 三功能（子进程隔离 env，py/mjs 行为一致）", (
     for (const r of [py("pss=abc123", { SF_MASK_KEYS: "pss" }), node("pss=abc123", { SF_MASK_KEYS: "pss" })]) {
       expect(r.stdout).toContain("pss=")
       expect(r.stdout).not.toContain("abc123")
-      expect(r.stdout).toMatch(/pss=\[SECRET_\d+\]/)
+      expect(r.stdout).toMatch(/pss=\{\{SECRET_[a-z2-7]{10}\}\}/)
     }
   })
 
@@ -247,7 +247,7 @@ describe("SF_MASK_* 三功能（子进程隔离 env，py/mjs 行为一致）", (
       process.env.SF_MASK_VALUES = lit
       const r3 = maskText("v " + lit, allCats(), false)
       expect(r3.out).not.toContain(lit)
-      expect(r3.out).toMatch(/\[SECRET_\d+\]/)
+      expect(r3.out).toMatch(/\{\{SECRET_[a-z2-7]{10}\}\}/)
       delete process.env.SF_MASK_VALUES
       process.env.SF_MASK_KEYS = "pss"
       const r4 = maskText("pss=abc123", allCats(), false)
@@ -259,5 +259,127 @@ describe("SF_MASK_* 三功能（子进程隔离 env，py/mjs 行为一致）", (
         else process.env[k] = saved[k]
       }
     }
+  })
+
+  test("SF_MASK_VALUES 单词边界：紧邻字母/数字/下划线不被误掩（py/node/ts 一致）", () => {
+    const lit = "abc123"
+    const input = "xabc123 abc123y _abc123 abc123_ 9abc123 abc1239 abc123"
+    const expected = /^xabc123 abc123y _abc123 abc123_ 9abc123 abc1239 \{\{SECRET_[a-z2-7]{10}\}\}$/
+    const pyOut = py(input, { SF_MASK_VALUES: lit }).stdout
+    const nodeOut = node(input, { SF_MASK_VALUES: lit }).stdout
+    expect(pyOut).toMatch(expected)
+    expect(nodeOut).toMatch(expected)
+    expect(nodeOut).toBe(pyOut)
+    const prev = process.env.SF_MASK_VALUES
+    try {
+      process.env.SF_MASK_VALUES = lit
+      const tsOut = maskText(input, allCats(), false).out
+      expect(tsOut).toMatch(expected)
+    } finally {
+      if (prev === undefined) delete process.env.SF_MASK_VALUES
+      else process.env.SF_MASK_VALUES = prev
+    }
+  })
+
+  test("CLI --restore 兼容占位符大小写与内部空白（py/node 一致）", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sf_restore_"))
+    try {
+      const tokNew = "{{" + "SECRET" + "_" + "abcde23456" + "}}"
+      const tokOld = "[" + "PHONE" + "_7]"
+      const valA = "restore-value-A"
+      const valB = "restore-value-B"
+      const mapPath = join(dir, "map.json")
+      writeFileSync(mapPath, JSON.stringify({
+        source_sha256: "x",
+        tokens: { [tokNew]: valA, [valA]: tokNew, [tokOld]: valB, [valB]: tokOld },
+      }), "utf8")
+      const replyPath = join(dir, "reply.txt")
+      writeFileSync(replyPath, "a=" + "{{ secret_ABCDE23456 }}" + " b=" + "[" + " phone_7 " + "]", "utf8")
+      for (const [cmd, script] of [["python", join(ROOT, "sensitive_filter.py")], [process.execPath, join(ROOT, "sensitive-filter.mjs")]] as const) {
+        const r = spawnSync(cmd, [script, "--restore", replyPath, "--map", mapPath, "--force"], {
+          encoding: "utf8", timeout: 60000,
+        })
+        expect(r.status).toBe(0)
+        expect(r.stdout).toBe("a=" + valA + " b=" + valB)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("HMAC 密钥文件损坏/不可用时明确报错，不静默回退临时密钥（py/node/ts）", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sf_keybad_"))
+    try {
+      const keyPath = join(dir, "key")
+      writeFileSync(keyPath, "a".repeat(32), "utf8") // 32 字节半写入形态：非 64 位 hex，必须拒绝
+      const input = "ip " + realIp
+      for (const [cmd, script] of [["python", join(ROOT, "sensitive_filter.py")], [process.execPath, join(ROOT, "sensitive-filter.mjs")]] as const) {
+        const r = spawnSync(cmd, [script, "--no-gitleaks"], {
+          input, encoding: "utf8", timeout: 60000, env: cleanEnv({ SF_KEY_FILE: keyPath }),
+        })
+        expect(r.status).not.toBe(0)
+        expect(r.stdout).toBe("")
+        expect(r.stderr).toContain("密钥文件")
+      }
+      const rDir = spawnSync(process.execPath, [join(ROOT, "sensitive-filter.mjs"), "--no-gitleaks"], {
+        input, encoding: "utf8", timeout: 60000, env: cleanEnv({ SF_KEY_FILE: dir }),
+      })
+      expect(rDir.status).not.toBe(0)
+      expect(rDir.stderr).toContain("密钥文件")
+      const prev = process.env.SF_KEY_FILE
+      try {
+        process.env.SF_KEY_FILE = keyPath
+        expect(() => maskText(input, allCats(), false)).toThrow(/密钥文件/)
+      } finally {
+        if (prev === undefined) delete process.env.SF_KEY_FILE
+        else process.env.SF_KEY_FILE = prev
+      }
+      // 有效密钥（64 位 hex）可正常读取；新密钥文件不覆盖既有文件
+      const goodKey = join(dir, "goodkey")
+      writeFileSync(goodKey, "a".repeat(64), "utf8")
+      for (const [cmd, script] of [["python", join(ROOT, "sensitive_filter.py")], [process.execPath, join(ROOT, "sensitive-filter.mjs")]] as const) {
+        const r = spawnSync(cmd, [script, "--no-gitleaks"], {
+          input, encoding: "utf8", timeout: 60000, env: cleanEnv({ SF_KEY_FILE: goodKey }),
+        })
+        expect(r.status).toBe(0)
+        expect(r.stdout).toMatch(/\{\{IPV4_[a-z2-7]{10}\}\}/)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("regress: 插件 renumber 旧映射不复用 + 磁盘碰撞复核", () => {
+  test("旧格式映射仅用于还原，新出站始终生成新格式占位符", () => {
+    const val = "203.0.113." + "21"
+    const legacy = T("IPV4", 21)
+    writeFileSync(join(mapDir, "sensitive_filter_map_legacy.json"), JSON.stringify({
+      source_sha256: "x", tokens: { [legacy]: val, [val]: legacy },
+    }), "utf8")
+    const text = "ip " + val
+    const span: [number, number][] = [[3, text.length]]
+    const { out, mapping } = renumber({ taken: span, mapping: { [val]: legacy } }, text)
+    expect(mapping[val]).toMatch(TOK_IPV4)
+    expect(mapping[val]).not.toBe(legacy)
+    expect(out).toBe("ip " + mapping[val])
+    saveMap(mapping, out)
+    expect(rehydrate(out)).toBe(text)
+  })
+
+  test("磁盘已有同 token 指向其它值时加盐，不复用冲突映射", () => {
+    const val = "203.0.113." + "22"
+    const tok = makeToken("IPV4", val)
+    writeFileSync(join(mapDir, "sensitive_filter_map_conflict.json"), JSON.stringify({
+      source_sha256: "x", tokens: { [tok]: "other-value" },
+    }), "utf8")
+    const text = "ip " + val
+    const span: [number, number][] = [[3, text.length]]
+    const { out, mapping } = renumber({ taken: span, mapping: { [val]: tok } }, text)
+    expect(mapping[val]).toMatch(TOK_IPV4)
+    expect(mapping[val]).not.toBe(tok)
+    expect(out).not.toBe("ip " + tok)
+    saveMap(mapping, out)
+    expect(rehydrate(out)).toBe(text)
   })
 })

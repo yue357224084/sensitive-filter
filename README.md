@@ -25,11 +25,11 @@ Run logs/config/code before pasting them into a cloud LLM (or your chat context)
 | 手机号 Phone | 中国大陆手机号 |
 | 银行卡 Bank card | Luhn 校验位验证（误报极低） |
 | 邮箱 Email | 通用邮箱格式 |
-| IPv4 | 点分十进制；内网段（10/8、172.16/12、192.168/16、127/8、169.254/16、100.64/10 CGNAT）默认豁免，`SF_MASK_PRIVATE_IP=1` 恢复掩码；RFC 5737 保留段不豁免。内嵌 IP 的主机名（`host-<ip>`、`a.b-<ip>:port`）整段作为一个 IPv4 类占位符掩码（私网内嵌与独立 IP 同策略豁免），避免留下可读前缀 + 编号让模型缩写成 `sz-64` 这类无映射伪名 |
+| IPv4 | 点分十进制；内网段（10/8、172.16/12、192.168/16、127/8、169.254/16、100.64/10 CGNAT）默认豁免，`SF_MASK_PRIVATE_IP=1` 恢复掩码；RFC 5737 保留段不豁免。内嵌 IP 的主机名（`host-<ip>`、`a.b-<ip>:port`）整段掩码为 `{{HOST_xxxxxxxxxx}}`（语义为“完整主机名”，与 `{{IPV4_xxxxxxxxxx}}` 区分；私网内嵌与独立 IP 同策略豁免），不再留下可读前缀 + 顺序编号让模型缩写成 `srv-64` 这类无映射伪名 |
 
-输出可逆：脱敏为 `[SECRET_2]`/`[IDCARD_1]`/`[PHONE_1]`/`[BANKCARD_1]`/`[EMAIL_1]`/`[IPV4_1]` 形占位符，映射文件仅存本地，LLM 返回后 `--restore` 回填。映射文件名与内容 sha256 绑定，防错配；超过上限自动清理（默认保留 5000 个，从最旧删）。
+输出可逆：脱敏为 `{{KIND_xxxxxxxxxx}}` 形占位符（KIND：`SECRET`/`IDCARD`/`PHONE`/`BANKCARD`/`EMAIL`/`IPV4`/`HOST`，后缀为 HMAC-SHA256 派生的小写 base32 10 位哈希，字符集 `a-z2-7`）——同一值跨批次/跨进程恒得同一占位符，与真实字段无任何数值关系，在本地密钥未泄露前提下无法由占位符反推 IP/手机号等低熵真值。映射文件仅存本地，LLM 返回后 `--restore` 回填；旧格式 `[KIND_n]` 仅保留还原兼容（历史会话/旧映射仍可回填）。映射文件名与内容 sha256 绑定，防错配；超过上限自动清理（默认保留 5000 个，从最旧删）。
 
-Reversible: tokens like `[SECRET_2]`/`[IDCARD_1]`/`[PHONE_1]`/`[BANKCARD_1]`/`[EMAIL_1]`/`[IPV4_1]`; the mapping file stays local and `--restore` refills values after the LLM replies. Map filename is hash-bound to content; auto-cleaned by capacity (default keep 5000, oldest first).
+Reversible: tokens like `{{SECRET_ab23cd45ef}}`/`{{IPV4_k3v7x2mq7a}}`/`{{HOST_ab23cd45ef}}` (10-char lowercase base32 of a keyed HMAC-SHA256; the same value always gets the same placeholder, with no numeric relation to the real field, and assuming the local HMAC key stays secret it cannot be used to recover low-entropy values). Legacy `[KIND_n]` tokens are still restored for old maps. The mapping file stays local and `--restore` refills values after the LLM replies. Map filename is hash-bound to content; auto-cleaned by capacity (default keep 5000, oldest first).
 
 ## 用法 / Usage
 
@@ -51,7 +51,7 @@ python sensitive_filter.py app.log --map-out ./maps
 # 映射文件 ./maps/sensitive_filter_map_<sha8>.json 含 {source_sha256, tokens} 双向字典
 
 # 步骤 2: 把脱敏文本贴给大模型，拿到回复
-# （LLM 回复里的 [IPV4_1]/[SECRET_1] 等占位符可原样引用）
+# （LLM 回复里的 {{IPV4_...}}/{{SECRET_...}} 等占位符可原样引用）
 
 # 步骤 3: 还原——把 LLM 回复里的占位符换回原值
 python sensitive_filter.py --restore llm_reply.txt --map ./maps/sensitive_filter_map_xxxxxxxx.json
@@ -75,7 +75,7 @@ node sensitive-filter.mjs 文件.txt --skip ipv4
 
 ## 原理与部署 / Principle & Deployment
 
-**原理**：所有发往大模型的内容（用户消息、系统提示、工具输出）在出境前替换为占位符（`192.0.2.1`/`sk-AbCdEf0123456789AbCdEf0123456789` 等），映射文件仅存本地。模型只看到占位符，引用时原样保留。工具执行前与回复展示前自动还原为真值。任何环节异常则阻断发送（fail-closed），原文绝不外泄。
+**原理**：所有发往大模型的内容（用户消息、系统提示、工具输出）在出境前替换为占位符（`{{IPV4_...}}`/`{{HOST_...}}`/`{{SECRET_...}}` 等），映射文件仅存本地。模型只看到占位符，引用时原样保留。工具执行前与回复展示前自动还原为真值。任何环节异常则阻断发送（fail-closed），原文绝不外泄。
 
 ### opencode 插件
 
@@ -96,7 +96,7 @@ cp opencode/plugins/sensitive-filter.ts .opencode/plugins/
 
 **V1 / V2 兼容（双入口）**：插件 default 导出为 `{ id, setup, server }`。OpenCode V1(>=1.18.29) 走 `server()`（原钩子逻辑不变），V2 走 `setup()` 用新 API 注册等价钩子。V2 映射：`messages/system.transform` → `session.hook("context")`（同时注册 `compaction`/`generate`/`title`）、`tool.execute.before` → `tool.hook("execute.before")`、`event` → `event.subscribe()`；V1 的 `experimental.text.complete` 在 V2 无对应钩子，改用 `session.hook("http.response")` 还原。
 
-**V2 流式(SSE)还原**：按 SSE 帧解析 → `JSON.parse` → 逐字符串字段替换 → `JSON.stringify` 回写（转义交给 JSON 序列化，故真值含换行/引号/反斜杠也安全）。占位符在流式下几乎必然被切成多个 delta（一个占位符是多个 token），跨帧撕裂用「扣帧」处理：某帧字段值以「疑似未完成的占位符前缀」结尾时该帧暂不发出，等下一帧同路径续上后拼接还原，流结束时连同半截文本原样冲出（不丢字节）。正常回复里只有极少数帧会被扣（延迟约一个 delta），其余立即透传；**不含 `[` 的帧逐字节透传**（含 `[` 的帧会经 JSON 重序列化：语义等价、字节可能变化）。帧边界 LF / CRLF 都认（网关可能规范化换行）。整体不向外抛异常（单帧异常原样透传，绝不污染回复；上游中断时已缓冲内容照常冲出），缓冲有上限，可用 `SF_SSE_REHYDRATE=0` 整段放行。
+**V2 流式(SSE)还原**：按 SSE 帧解析 → `JSON.parse` → 逐字符串字段替换 → `JSON.stringify` 回写（转义交给 JSON 序列化，故真值含换行/引号/反斜杠也安全）。占位符在流式下几乎必然被切成多个 delta（一个占位符是多个 token），跨帧撕裂用「扣帧」处理：某帧字段值以「疑似未完成的占位符前缀」结尾时该帧暂不发出，等下一帧同路径续上后拼接还原，流结束时连同半截文本原样冲出（不丢字节）。正常回复里只有极少数帧会被扣（延迟约一个 delta），其余立即透传；**不含 `[`、`{{` 或末尾单 `{` 的帧逐字节透传**（其余帧会经 JSON 重序列化：语义等价、字节可能变化）。帧边界 LF / CRLF 都认（网关可能规范化换行）。整体不向外抛异常（单帧异常原样透传，绝不污染回复；上游中断时已缓冲内容照常冲出），缓冲有上限，可用 `SF_SSE_REHYDRATE=0` 整段放行。
 
 > V2 下仍无法还原的情况：WebSocket 型 provider 不走 `http.response`（需 `experimental.ws.receive`，暂未接入）；`tool_call.arguments` / Anthropic `input_json_delta.partial_json` 这类「JSON 内嵌 JSON」的字段只做单层替换，多层转义的真值可能不精确（工具参数另有 `tool.execute.before` 兜底还原）。
 
@@ -117,7 +117,7 @@ SF_UPSTREAM=https://your-upstream/v1 node codex/proxy.mjs
 # 3. 重启 codex
 ```
 
-代理出站掩码 `instructions`/`input` + 注入占位符指令 + 确定性持久映射（与 CLI/插件互操作）；入站 SSE 跨 chunk 还原 + JSON 递归还原。
+代理出站掩码 `instructions`/`input` + 注入占位符指令 + `{{KIND_hash10}}` 确定性占位符与持久映射（与 CLI/插件互操作，新出站不复用旧格式/旧类别映射）；入站 SSE 按事件 JSON 解码 + 逐字段还原 + JSON 序列化回写（跨事件/跨 chunk 撕裂拼接、新旧格式均支持，转义安全）+ JSON 递归还原。
 
 排障：`--debug`（等价 `SF_PROXY_DEBUG=1`）输出掩码/还原前后的明文请求与响应；`--log-file <路径>`（等价 `SF_PROXY_LOGFILE`）把日志追加写入文件（含 debug 明文，文件设 0600，勿外传）。
 
@@ -130,6 +130,7 @@ SF_UPSTREAM=https://your-upstream/v1 node codex/proxy.mjs
 | `SF_SKIP=类别` | 跳过指定类别 | 无 |
 | `SF_MAP_DIR=目录` | 映射文件目录（CLI 用 `--map-out`） | 系统临时目录 |
 | `SF_MAP_KEEP=数量` | 映射保留上限（从最旧清理） | 5000 |
+| `SF_KEY_FILE=路径` | 占位符 HMAC 密钥文件（同机插件/CLI/代理应指向同一文件，0600；格式为 64 位十六进制字符串，不存在时自动生成并原子发布；损坏/不可读写时直接报错，不静默改用临时密钥） | 系统临时目录 `sensitive_filter_key` |
 | `SF_MASK_PRIVATE_IP=1` | 私网 IPv4（10/8、172.16/12、192.168/16、127/8、169.254/16、100.64/10 CGNAT）也掩码；不设 = 内网默认豁免 | 内网豁免 |
 | `SF_MASK_VALUES=值,...` | 自定义字面值脱敏（逗号分隔，≥4 字符，过短忽略并告警；命中归 SECRET 类、优先级最高） | 无 |
 | `SF_MASK_KEYS=键,...` | 自定义键名脱敏（逗号分隔；命中 `key=`/`key:` 赋值行掩值、键名保留；子串式匹配、大小写不敏感） | 无 |
@@ -159,6 +160,7 @@ SF_UPSTREAM=https://your-upstream/v1 node codex/proxy.mjs
 - 纯格式规则（手机号/IP）有少量误报属正常，宁多勿漏
 - 关键名字串匹配（`passwd`/`token`/`secret` 等）区分不了「标识符」与「凭据值」，纯词如 `passwd` 也可能被登记掩码——属宁多勿漏取舍
 - 占位符查不到映射时（映射被清理/跨机/跨目录）保持原样并在 stderr 告警一次，不会静默改写
+- 占位符本身不携带真实结构（如 `{{HOST_...}}` 只说明“这是一台主机名”），刻意不暴露真实前缀/IP 结构；若某任务必须依据真值本身判断（如核对主机名前缀），请改用工具返回的布尔结论、或对该类别临时设 `SF_SKIP`/`SF_ONLY`（并确认可接受明文外发）
 - 脱敏只覆盖「发往模型的那份拷贝」：本地数据库 part 列、临时映射文件（含双向还原表）均为明文，请自行控制目录权限与清理
 - 不检测编码后的敏感值：base64/URL/hex 编码过的内容不会命中（**有意不实现解码层**——本工具防的是明文顺手泄漏，编码绕过属有意规避，且解码正常文本会显著抬高误报）。如需覆盖，请在调用方先解码，或依赖上游网关的入站审核
 

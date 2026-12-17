@@ -113,6 +113,22 @@ describe("SSE 流式还原", () => {
     expect(all).not.toContain(tok)
   })
 
+  test("新格式 {{KIND_hash10}} 跨 3 帧撕裂（含 '{{' 被拆成单字符）能还原", () => {
+    const tok = "{{HOST_qwerty2345}}"
+    const real = "jdboxsz-" + "203.0.113." + "77"
+    writeMap([[tok, real]])
+    const out = run([delta("host {"), delta("{HOST_qw"), delta("erty2345}}"), delta(" ok"), DONE])
+    expect(visible(out)).toBe("host " + real + " ok")
+    expect(out).not.toContain("qwerty2345")
+  })
+
+  test("新格式完整占位符能还原（SSE）", () => {
+    const tok = "{{SECRET_abcdefghij}}"
+    writeMap([[tok, "sk-" + "AbCdEf0123456789AbCdEf0123456789"]])
+    const out = run([delta("key " + tok), DONE])
+    expect(visible(out)).toBe("key sk-AbCdEf0123456789AbCdEf0123456789")
+  })
+
   test("流结束时残留半截占位符不丢字节", () => {
     writeMap([[T("IPV4", 9), "198.51.100." + "9"]])
     const chunks = [delta("The IP is ["), delta("IPV")]
@@ -149,5 +165,131 @@ describe("SSE 流式还原", () => {
     expect(out).toContain(real)
     expect(out).toContain("主机")
     expect(out.endsWith(DONE)).toBe(true)
+  })
+
+  test("新格式 }} 被拆到两帧（含空白变体）能还原", () => {
+    const tok = "{{HOST_" + "qwerty2345" + "}}"
+    const real = "host-" + "203.0.113." + "88"
+    writeMap([[tok, real]])
+    const out1 = run([delta("a " + tok.slice(0, -1)), delta("} b"), DONE])
+    expect(visible(out1)).toBe("a " + real + " b")
+    const spaced = "{{ HOST_" + "qwerty2345" + " }}"
+    const out2 = run([delta("c " + spaced.slice(0, -1)), delta("} d"), DONE])
+    expect(visible(out2)).toBe("c " + real + " d")
+  })
+
+  test("前文已有完整占位符的 }} 时，末尾单个 { 仍能跨帧拼接还原", () => {
+    const tokA = "{{IPV4_" + "j2reieywfd" + "}}"
+    const tokB = "{{HOST_" + "qwerty2345" + "}}"
+    const realA = "192.0.2." + "71"
+    const realB = "host-" + "203.0.113." + "72"
+    writeMap([[tokA, realA], [tokB, realB]])
+    const out = run([delta("a " + tokA + " {"), delta("{HOST_" + "qwerty2345" + "}} ok"), DONE])
+    expect(visible(out)).toBe("a " + realA + " " + realB + " ok")
+  })
+
+  test("逐字符 delta 重放新格式占位符每个切点都能还原", () => {
+    const tok = "{{HOST_" + "qwerty2345" + "}}"
+    const real = "host-" + "203.0.113." + "73"
+    writeMap([[tok, real]])
+    const chunks = [...("x " + tok + " y")].map((c) => delta(c)).concat([DONE])
+    expect(visible(run(chunks))).toBe("x " + real + " y")
+  })
+
+  test("跨帧拼接后只 rehydrate 一次：rewrites 计数正确，真值内占位符形态文本不被二次替换", () => {
+    const tokSimple = "{{SECRET_" + "stuvw23456" + "}}"
+    const tokA = "{{SECRET_" + "abcde23456" + "}}"
+    const tokB = "{{HOST_" + "qwerty2345" + "}}"
+    const realSimple = "value-only"
+    const realA = "value " + tokB
+    const realB = "REALHOST"
+    writeMap([[tokSimple, realSimple], [tokA, realA], [tokB, realB]])
+
+    const r1 = new SseRehydrator()
+    let out1 = r1.push(delta("s " + tokSimple.slice(0, 8)))
+    out1 += r1.push(delta(tokSimple.slice(8) + " e") + DONE)
+    out1 += r1.flush()
+    expect(visible(out1)).toBe("s " + realSimple + " e")
+    expect(r1.rewrites).toBe(1)
+
+    const r2 = new SseRehydrator()
+    let out2 = r2.push(delta("x " + tokA.slice(0, 8)))
+    out2 += r2.push(delta(tokA.slice(8) + " y") + DONE)
+    out2 += r2.flush()
+    expect(visible(out2)).toBe("x " + realA + " y")
+    expect(visible(out2)).not.toContain(realB)
+  })
+
+  test("SF-06 交错输出：按逻辑输出标识隔离，不把 B 的输出拼进 A 的占位符", () => {
+    const tok = "{{SECRET_" + "abcdefghij" + "}}"
+    const real = "REAL_A"
+    writeMap([[tok, real]])
+    const item = (id: string, idx: number, delta: string) => frame({ type: "response.output_text.delta", item_id: id, output_index: idx, content_index: 0, delta })
+    const out = run([item("msg_A", 0, "A " + tok.slice(0, 8)), item("msg_B", 1, "other"), item("msg_A", 0, tok.slice(8)), DONE])
+    const byItem: Record<string, string> = {}
+    for (const f of out.split("\n\n").filter(Boolean)) {
+      try {
+        const o = JSON.parse(f.replace(/^data: /, ""))
+        if (o.item_id) byItem[o.item_id] = (byItem[o.item_id] || "") + o.delta
+      } catch { /* [DONE] */ }
+    }
+    expect(byItem).toEqual({ msg_A: "A " + real, msg_B: "other" })
+  })
+
+  test("SF-06 同帧多个字段各含不同切点的半占位符，均能独立还原", () => {
+    const tok = "{{SECRET_" + "abcdefghij" + "}}"
+    const real = "REAL_A"
+    writeMap([[tok, real]])
+    const choice = (content: string, reasoning: string) => frame({ choices: [{ index: 0, delta: { content, reasoning_content: reasoning } }] })
+    const out = run([choice(tok.slice(0, 8), tok.slice(0, 9)), choice(tok.slice(8), tok.slice(9)), DONE])
+    const fields = { content: "", reasoning_content: "" }
+    for (const f of out.split("\n\n").filter(Boolean)) {
+      try {
+        const x = JSON.parse(f.replace(/^data: /, "")).choices[0].delta
+        fields.content += x.content
+        fields.reasoning_content += x.reasoning_content
+      } catch { /* [DONE] */ }
+    }
+    expect(fields).toEqual({ content: real, reasoning_content: real })
+  })
+
+  test("SF-06 同帧多字段一个续接成功、一个仍半截：只输出已就绪部分，不丢不重", () => {
+    const tok = "{{SECRET_" + "abcdefghij" + "}}"
+    const real = "REAL_A"
+    writeMap([[tok, real]])
+    // content 只切两半（第二帧完成后半段即完整）；reasoning_content 切三段（第二帧仍为半截）
+    const f1 = frame({ choices: [{ index: 0, delta: { content: tok.slice(0, 10), reasoning_content: tok.slice(0, 4) } }] })
+    const f2 = frame({ choices: [{ index: 0, delta: { content: tok.slice(10), reasoning_content: tok.slice(4, 12) } }] })
+    const f3 = frame({ choices: [{ index: 0, delta: { reasoning_content: tok.slice(12) } }] })
+    const out = run([f1, f2, f3, DONE])
+    const content: string[] = []
+    const reasoning: string[] = []
+    for (const f of out.split("\n\n").filter(Boolean)) {
+      try {
+        const x = JSON.parse(f.replace(/^data: /, "")).choices[0].delta
+        if (x.content !== undefined) content.push(x.content)
+        if (x.reasoning_content !== undefined) reasoning.push(x.reasoning_content)
+      } catch { /* [DONE] */ }
+    }
+    expect(content.join("")).toBe(real)
+    expect(reasoning.join("")).toBe(real)
+  })
+
+  test("SF-06 同槽 done/completed 非增量事件释放半截文本，不丢字节", () => {
+    const tok = "{{SECRET_" + "abcdefghij" + "}}"
+    writeMap([[tok, "REAL_A"]])
+    const item = (type: string, delta: string) => frame({ type, item_id: "msg_X", output_index: 0, content_index: 0, delta })
+    const out = run([item("response.output_text.delta", "x " + tok.slice(0, 8)), frame({ type: "response.output_text.done", item_id: "msg_X", output_index: 0, content_index: 0, text: "x " + tok }), DONE])
+    const vis: string[] = []
+    for (const f of out.split("\n\n").filter(Boolean)) {
+      try {
+        const o = JSON.parse(f.replace(/^data: /, ""))
+        if (typeof o.delta === "string") vis.push(o.delta)
+        if (typeof o.text === "string") vis.push(o.text)
+      } catch { /* [DONE] */ }
+    }
+    // 非增量帧不消费该槽：旧帧半截文本原样放出（不丢字节），done 帧的完整占位符正常还原
+    expect(vis.join("")).toContain("x " + tok.slice(0, 8))
+    expect(vis.join("")).toContain("x REAL_A")
   })
 })

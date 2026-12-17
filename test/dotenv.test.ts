@@ -19,6 +19,7 @@ const MAIL = "user" + "@" + "example" + ".com"
 
 const dirs: string[] = []
 const procs: Bun.Subprocess[] = []
+const MAP_DIR = mkdtempSync(join(tmpdir(), "sfdotenv_maps_")); dirs.push(MAP_DIR) // 隔离映射目录：避免复用 /tmp 里历史映射的同值编号
 function tmp(name: string) {
   const d = mkdtempSync(join(tmpdir(), "sfdotenv_" + name + "_"))
   dirs.push(d)
@@ -36,7 +37,7 @@ afterAll(cleanup)
 function cleanEnv(extra: Record<string, string> = {}) {
   const env: Record<string, string> = {}
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("SF_")) env[k] = v
-  return { ...env, ...extra }
+  return { ...env, SF_MAP_DIR: MAP_DIR, ...extra }
 }
 
 // tmp 树：sensitive-filter.mjs（根 .env 的加载者）+ codex/proxy.mjs（codex/.env 的加载者）
@@ -111,9 +112,9 @@ describe("dotenv 注入（.env 优先于系统环境变量）", () => {
     const got = mock.bodies[0]
     expect(got).toContain(PHONE) // .env 的 skip=phone 覆盖系统 ipv4 → 手机号未掩
     expect(got).not.toContain(IP)
-    expect(got).toMatch(/\[IPV4_\d+\]/)
+    expect(got).toMatch(/\{\{IPV4_[a-z2-7]{10}\}\}/)
     expect(got).not.toContain(SK)
-    expect(got).toMatch(/\[SECRET_\d+\]/)
+    expect(got).toMatch(/\{\{SECRET_[a-z2-7]{10}\}\}/)
     mock.stop()
   })
 
@@ -137,7 +138,7 @@ describe("dotenv 注入（.env 优先于系统环境变量）", () => {
     const got = mock.bodies[0]
     expect(got).toContain(IP) // .env 的 only=email 覆盖系统 ipv4 → IP 放行
     expect(got).not.toContain(MAIL)
-    expect(got).toMatch(/\[EMAIL_\d+\]/)
+    expect(got).toMatch(/\{\{EMAIL_[a-z2-7]{10}\}\}/)
     mock.stop()
   })
 
@@ -173,9 +174,9 @@ describe("dotenv 注入（.env 优先于系统环境变量）", () => {
     const got = mock.bodies[0]
     expect(got).toContain(IP) // codex/.env 的 skip=ipv4 优先于根 .env 的 phone
     expect(got).not.toContain(SK)
-    expect(got).toMatch(/\[SECRET_\d+\]/)
+    expect(got).toMatch(/\{\{SECRET_[a-z2-7]{10}\}\}/)
     expect(got).not.toContain(PHONE)
-    expect(got).toMatch(/\[PHONE_\d+\]/)
+    expect(got).toMatch(/\{\{PHONE_[a-z2-7]{10}\}\}/)
     mock.stop()
   })
 })
