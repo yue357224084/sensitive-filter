@@ -5,6 +5,7 @@
 // 子进程隔离：tmp 内复刻 tmp根/sensitive-filter.mjs + tmp根/codex/proxy.mjs（相对 import 成立），不污染项目根。
 // 源码不写字面占位符/IP。根 .env 由 mjs 的 loadDotEnv 读，codex/.env 由 proxy 的 loadDotEnv 读（后者后加载、优先）。
 import { afterAll, describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, cpSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -27,8 +28,18 @@ function tmp(name: string) {
   dirs.push(d)
   return d
 }
+// Windows 下 bun 代理可能是经 shim 启动的子进程：只 kill 父进程会留下孤儿代理，必须按进程树终止
+function killTree(p: any) {
+  try {
+    if (process.platform === "win32" && p && p.pid) {
+      spawnSync("taskkill", ["/pid", String(p.pid), "/T", "/F"], { stdio: "ignore", timeout: 10000 })
+      return
+    }
+  } catch { /* fallthrough */ }
+  try { p.kill() } catch { /* ignore */ }
+}
 function cleanup() {
-  for (const p of procs) { try { p.kill() } catch {} }
+  for (const p of procs) killTree(p)
   procs.length = 0
   for (const d of dirs) { try { rmSync(d, { recursive: true, force: true }) } catch {} /* win32 句柄延迟：残留无害 */ }
   dirs.length = 0

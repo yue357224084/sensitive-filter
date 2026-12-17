@@ -4,6 +4,7 @@
 // 注意：占位符一律运行时拼接（T 助手 / 字符串分段），源码不写字面真值，注释只用 [SECRET_n] 形（无数字）。
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createHash } from "node:crypto"
@@ -58,8 +59,18 @@ afterEach(() => {
 afterAll(() => {
   try { rmSync(TEST_KEY_DIR, { recursive: true, force: true }) } catch { /* ignore */ }
 })
+// Windows 下 bun 代理可能是经 shim 启动的子进程：只 kill 父进程会留下孤儿代理，必须按进程树终止
+function killTree(p: any) {
+  try {
+    if (process.platform === "win32" && p && p.pid) {
+      spawnSync("taskkill", ["/pid", String(p.pid), "/T", "/F"], { stdio: "ignore", timeout: 10000 })
+      return
+    }
+  } catch { /* fallthrough */ }
+  try { p.kill() } catch { /* ignore */ }
+}
 function cleanup() {
-  for (const p of procs) { try { p.kill() } catch {} }
+  for (const p of procs) killTree(p)
   procs = []
   for (const d of maps) { try { rmSync(d, { recursive: true, force: true }) } catch {} }
   maps = []
