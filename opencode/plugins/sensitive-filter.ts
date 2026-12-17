@@ -227,7 +227,7 @@ function scanMaps(): MapScan {
   if (scanCache?.key === key) return scanCache.scan
   const tok2val = new Map<string, string>()
   // 新格式 {{KIND_hash10}} 与旧格式 [KIND_n] 都识别（旧格式仅用于入站还原旧会话里的占位符）
-  const tokRe = /^(?:\{\{[A-Z][A-Z0-9]*_[a-z2-7]{10}\}\}|\[[A-Z][A-Z0-9]*_\d+\])$/
+  const tokRe = /^(?:\{\{(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4|HOST)_[a-z2-7]{10}\}\}|\[(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\])$/
   // tokens 是双向字典：{占位符: 原值, 原值: 占位符}。
   // 按 mtime 降序先到先得（同键冲突时新文件胜出）。
   files.sort((a, b) => b.m - a.m)
