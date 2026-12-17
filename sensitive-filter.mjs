@@ -118,7 +118,8 @@ function makeToken(kind, value) {
 
 const TOKEN_RE = /^\{\{[A-Z][A-Z0-9]*_[a-z2-7]{10}\}\}$|^\[(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\]$/
 // 还原兼容：占位符内部空白与大小写变化（与插件/代理 TOKEN_ANY/canonicalToken 对齐）
-const TOKEN_STRIP_RE = /\{\{\s*[A-Za-z][A-Za-z0-9_]*_[a-z2-7]{10}\s*\}\}|\[\s*(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\s*\]/gi
+// 仅识别已知 KIND（模板文本如 {{foo_abcdefghij}} 不当候选占位符）
+const TOKEN_STRIP_RE = /\{\{\s*(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4|HOST)_[a-z2-7]{10}\s*\}\}|\[\s*(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\s*\]/gi
 
 function canonicalToken(t) {
   const s = t.replace(/\s+/g, "")

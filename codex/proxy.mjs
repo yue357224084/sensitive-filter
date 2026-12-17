@@ -64,7 +64,8 @@ if (LOGFILE) {
 }
 
 const TOKEN_KEY_RE = /^(?:\{\{[A-Z][A-Z0-9]*_[a-z2-7]{10}\}\}|\[(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\])$/
-const TOKEN_STRIP = /\{\{\s*[A-Za-z][A-Za-z0-9_]*_[a-z2-7]{10}\s*\}\}|\[\s*(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\s*\]/gi
+// 仅识别已知 KIND（模板文本如 {{foo_abcdefghij}} 不当候选占位符）
+const TOKEN_STRIP = /\{\{\s*(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4|HOST)_[a-z2-7]{10}\s*\}\}|\[\s*(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\s*\]/gi
 function canonicalToken(t) {
   const s = t.replace(/\s+/g, "")
   if (s.startsWith("{{")) {
@@ -321,6 +322,22 @@ function sseIsDelta(obj, path) {
   return true
 }
 
+// 整帧是否为增量帧：非增量帧（*.done、response.completed、带 finish_reason 的帧等）不会再续接任何待续槽，
+// 必须先释放全部被扣帧再发出本帧，保证事件顺序不被越前（否则 completed/done 会先于末尾 delta 发出）。
+function sseFrameIsDelta(obj) {
+  if (Array.isArray(obj && obj.choices)) {
+    let hasDelta = false
+    for (const ch of obj.choices) {
+      if (!ch || typeof ch !== "object") continue
+      if (ch.finish_reason !== undefined && ch.finish_reason !== null) return false
+      if (ch.delta && typeof ch.delta === "object") hasDelta = true
+    }
+    return hasDelta
+  }
+  if (typeof (obj && obj.type) === "string") return obj.type.endsWith(".delta") || obj.type.includes("delta")
+  return true
+}
+
 class SseRehydrator {
   constructor(counts) {
     this.counts = counts
@@ -388,8 +405,13 @@ class SseRehydrator {
     const curPartials = new Map()
     let out = ""
 
-    // 1) 已有待续帧：按逻辑输出标识匹配。同槽增量 → 拼接；同槽非增量 → 半截文本放回旧帧并释放该槽；
-    //    其它输出交错 → 保持待续。
+    // 非增量帧：先释放全部被扣帧（半截文本放回原帧），再处理当前帧；且当前帧自身不登记待续（不会再被续接）
+    if (!sseFrameIsDelta(obj)) {
+      out += this.releaseAll()
+      return out + this.rebuild(p.lines, p.lineIndex, obj)
+    }
+
+    // 1) 已有待续帧：按逻辑输出标识匹配。同槽增量 → 拼接；其它输出交错 → 保持待续。
     const kept = []
     for (const f of this.held) {
       const remaining = []

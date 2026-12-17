@@ -43,14 +43,21 @@ function visible(out: string): string {
     .map((o: any) => o.choices[0].delta.content as string).join("")
 }
 
+let prevKeyFile: string | undefined
 beforeEach(() => {
   prevDir = process.env.SF_MAP_DIR
+  prevKeyFile = process.env.SF_KEY_FILE
   dir = mkdtempSync(join(tmpdir(), "sf_sse_"))
   process.env.SF_MAP_DIR = dir
+  const keyFile = join(dir, "key")
+  writeFileSync(keyFile, "a".repeat(64), "utf8")
+  process.env.SF_KEY_FILE = keyFile
 })
 afterEach(() => {
   if (prevDir === undefined) delete process.env.SF_MAP_DIR
   else process.env.SF_MAP_DIR = prevDir
+  if (prevKeyFile === undefined) delete process.env.SF_KEY_FILE
+  else process.env.SF_KEY_FILE = prevKeyFile
   try { rmSync(dir, { recursive: true, force: true }) } catch { /* win32 偶发 EBUSY，无害 */ }
 })
 
@@ -288,8 +295,40 @@ describe("SSE 流式还原", () => {
         if (typeof o.text === "string") vis.push(o.text)
       } catch { /* [DONE] */ }
     }
-    // 非增量帧不消费该槽：旧帧半截文本原样放出（不丢字节），done 帧的完整占位符正常还原
+    // 非增量帧先释放全部被扣帧（半截文本原样放出，不丢字节），done 帧的完整占位符正常还原
     expect(vis.join("")).toContain("x " + tok.slice(0, 8))
     expect(vis.join("")).toContain("x REAL_A")
+  })
+
+  test("乱序回归：Responses 末尾 delta 以 { 结尾被扣，completed/done 不得越前", () => {
+    const out = run([
+      frame({ type: "response.output_text.delta", item_id: "m1", output_index: 0, content_index: 0, delta: "tail {" }),
+      frame({ type: "response.output_text.done", item_id: "m1", output_index: 0, content_index: 0, text: "tail {" }),
+      frame({ type: "response.completed", response: {} }),
+      DONE,
+    ])
+    const frames = out.split("\n\n").filter(Boolean)
+    const types = frames.map((f) => {
+      try { return JSON.parse(f.replace(/^data: /, "")).type } catch { return f.trim() }
+    })
+    expect(types).toEqual(["response.output_text.delta", "response.output_text.done", "response.completed", "data: [DONE]"])
+    const delta = JSON.parse(frames[0].replace(/^data: /, "")).delta
+    expect(delta).toBe("tail {")
+  })
+
+  test("乱序回归：Chat Completions 末尾 delta 以 [ 结尾被扣，finish_reason 帧不得越前", () => {
+    const out = run([
+      frame({ choices: [{ index: 0, delta: { content: "x [" }, finish_reason: null }] }),
+      frame({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+      DONE,
+    ])
+    const frames = out.split("\n\n").filter(Boolean)
+    const parsed = frames.map((f) => {
+      try { return JSON.parse(f.replace(/^data: /, "")) } catch { return null }
+    })
+    expect(parsed[0].choices[0].delta.content).toBe("x [")
+    expect(parsed[0].choices[0].finish_reason).toBeNull()
+    expect(parsed[1].choices[0].finish_reason).toBe("stop")
+    expect(frames[2].trim()).toBe("data: [DONE]")
   })
 })

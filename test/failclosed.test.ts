@@ -5,7 +5,7 @@
 // 子区间作为独立值掩码/映射/还原。
 // 注意：所有占位符与样本运行时拼接，源码不写字面形态。
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import SensitiveFilterPlugin from "../opencode/plugins/sensitive-filter.ts"
@@ -27,14 +27,21 @@ const joined = parts.join(glue)
 let prevMapDir: string | undefined
 let mapDir = ""
 
+let prevKeyFile: string | undefined
 beforeEach(() => {
   prevMapDir = process.env.SF_MAP_DIR
+  prevKeyFile = process.env.SF_KEY_FILE
   mapDir = mkdtempSync(join(tmpdir(), "sf_failclosed_"))
   process.env.SF_MAP_DIR = mapDir
+  const keyFile = join(mapDir, "key")
+  writeFileSync(keyFile, "a".repeat(64), "utf8")
+  process.env.SF_KEY_FILE = keyFile
 })
 afterEach(() => {
   if (prevMapDir === undefined) delete process.env.SF_MAP_DIR
   else process.env.SF_MAP_DIR = prevMapDir
+  if (prevKeyFile === undefined) delete process.env.SF_KEY_FILE
+  else process.env.SF_KEY_FILE = prevKeyFile
   try { rmSync(mapDir, { recursive: true, force: true }) } catch { /* win32 偶发 EBUSY，残留无害 */ }
 })
 

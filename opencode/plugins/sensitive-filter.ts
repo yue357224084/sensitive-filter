@@ -64,7 +64,8 @@ loadDotEnv()
 // 参考 magpie Privacy masking：类别名说明值的语义（HOST 为完整主机名、IPV4 为地址），随机感后缀
 // 与真实字段无任何数值关系，同一值跨批次/跨进程稳定复用，且无法由占位符反推低熵真值（IP/手机号）。
 const HASH_LEN = 10
-const TOKEN_SRC_NEW = "\\{\\{\\s*[A-Za-z][A-Za-z0-9_]*_[a-z2-7]{10}\\s*\\}\\}"
+// 仅识别已知 KIND（模板文本如 {{foo_abcdefghij}} 不当候选占位符，避免误告警）
+const TOKEN_SRC_NEW = "\\{\\{\\s*(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4|HOST)_[a-z2-7]{10}\\s*\\}\\}"
 const TOKEN_SRC_OLD = "\\[\\s*(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\\d+\\s*\\]"
 const TOKEN_HAS = new RegExp(TOKEN_SRC_NEW + "|" + TOKEN_SRC_OLD, "i")
 const TOKEN_ANY = new RegExp("(?:" + TOKEN_SRC_NEW + "|" + TOKEN_SRC_OLD + ")", "gi")
@@ -1037,6 +1038,22 @@ function sseIsDelta(obj: any, path: string[]): boolean {
   return true // 无 type 的裸 JSON 流按路径续接
 }
 
+// 整帧是否为增量帧：非增量帧（*.done、response.completed、带 finish_reason 的帧等）不会再续接任何待续槽，
+// 必须先释放全部被扣帧再发出本帧，保证事件顺序不被越前（否则 completed/done 会先于末尾 delta 发出）。
+function sseFrameIsDelta(obj: any): boolean {
+  if (Array.isArray(obj?.choices)) {
+    let hasDelta = false
+    for (const ch of obj.choices) {
+      if (!ch || typeof ch !== "object") continue
+      if (ch.finish_reason !== undefined && ch.finish_reason !== null) return false
+      if (ch.delta && typeof ch.delta === "object") hasDelta = true
+    }
+    return hasDelta
+  }
+  if (typeof obj?.type === "string") return obj.type.endsWith(".delta") || obj.type.includes("delta")
+  return true // 无 type 的裸 JSON 流按路径续接
+}
+
 // 流式还原器（纯字符串进出，便于单测；不依赖流 API）
 class SseRehydrator {
   private pending = ""
@@ -1115,8 +1132,13 @@ class SseRehydrator {
     const curPartials = new Map<string, SsePartialSlot>()
     let out = ""
 
-    // 1) 处理已有待续帧：按逻辑输出标识匹配。同槽增量 → 拼接；同槽非增量（done/completed 等）→ 把半截文本放回旧帧并释放该槽；
-    //    其它输出交错 → 保持待续。
+    // 非增量帧：先释放全部被扣帧（半截文本放回原帧），再处理当前帧；且当前帧自身不登记待续（不会再被续接）
+    if (!sseFrameIsDelta(obj)) {
+      out += this.releaseAll()
+      return out + this.rebuild(p.lines, p.lineIndex, obj)
+    }
+
+    // 1) 处理已有待续帧：按逻辑输出标识匹配。同槽增量 → 拼接；其它输出交错 → 保持待续。
     const kept: SseHeldFrame[] = []
     for (const f of this.held) {
       const remaining: SsePartialSlot[] = []

@@ -1,7 +1,7 @@
 // bun test: bun test test/plugin.test.ts
 // 测 plugin/sensitive-filter.ts 的内联核心（拼装/掩码/还原/槽）+ py(spawn) 对拍。
 // 注意：所有 token 字符串运行时拼接，源码不写字面占位符。
-import { afterAll, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync, mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -27,10 +27,29 @@ const {
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, "..")
 
+// 隔离密钥与映射目录：测试进程不触碰系统临时目录里的真实密钥/映射文件
+const TEST_DIR = mkdtempSync(join(tmpdir(), "sf_plugin_test_"))
+const TEST_KEY_FILE = join(TEST_DIR, "key")
+writeFileSync(TEST_KEY_FILE, "a".repeat(64), "utf8")
+let prevKeyFile: string | undefined
+let prevMapDir: string | undefined
+beforeEach(() => {
+  prevKeyFile = process.env.SF_KEY_FILE
+  prevMapDir = process.env.SF_MAP_DIR
+  process.env.SF_KEY_FILE = TEST_KEY_FILE
+  process.env.SF_MAP_DIR = TEST_DIR
+})
+afterEach(() => {
+  if (prevKeyFile === undefined) delete process.env.SF_KEY_FILE
+  else process.env.SF_KEY_FILE = prevKeyFile
+  if (prevMapDir === undefined) delete process.env.SF_MAP_DIR
+  else process.env.SF_MAP_DIR = prevMapDir
+})
+
 const T = (c, n) => "[" + c + "_" + n + "]"
 const phoneTok = T("PHONE", 1)
 const realPhone = "1390000000" + "1"
-const mapPath = join(tmpdir(), "sensitive_filter_map_paritytest.json")
+const mapPath = join(TEST_DIR, "sensitive_filter_map_paritytest.json")
 
 // 映射文件 tokens 是双向字典: {token: 原值, 原值: token}（与部署插件契约一致）
 function writeMap(p, pairs) {
@@ -96,6 +115,7 @@ const allCats = () => new Set(CATS.map((c) => c[0]))
 
 afterAll(() => {
   try { unlinkSync(mapPath) } catch { /* 已清理 */ }
+  try { rmSync(TEST_DIR, { recursive: true, force: true }) } catch { /* win32 偶发 EBUSY，残留无害 */ }
 })
 
 describe("makeSep", () => {
@@ -437,7 +457,7 @@ describe("py/ts 对拍（同一样本，spawn py vs 内联核心）", () => {
 })
 
 describe("钩子级 e2e（掩码→还原闭环 / fail-closed）", () => {
-  const hookMap = join(tmpdir(), "sensitive_filter_map_hooktest.json")
+  const hookMap = join(TEST_DIR, "sensitive_filter_map_hooktest.json")
   const ipTok = T("IPV", 9) + ""
   const ipTokFull = "[" + "IPV4" + "_9]"
   const secTok = "[" + "SECRET" + "_9]"

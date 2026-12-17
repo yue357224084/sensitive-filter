@@ -20,6 +20,8 @@ const MAIL = "user" + "@" + "example" + ".com"
 const dirs: string[] = []
 const procs: Bun.Subprocess[] = []
 const MAP_DIR = mkdtempSync(join(tmpdir(), "sfdotenv_maps_")); dirs.push(MAP_DIR) // 隔离映射目录：避免复用 /tmp 里历史映射的同值编号
+const KEY_FILE = join(MAP_DIR, "testkey")
+writeFileSync(KEY_FILE, "a".repeat(64), "utf8") // 隔离密钥：不触碰系统临时目录里的真实密钥文件
 function tmp(name: string) {
   const d = mkdtempSync(join(tmpdir(), "sfdotenv_" + name + "_"))
   dirs.push(d)
@@ -37,7 +39,7 @@ afterAll(cleanup)
 function cleanEnv(extra: Record<string, string> = {}) {
   const env: Record<string, string> = {}
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("SF_")) env[k] = v
-  return { ...env, SF_MAP_DIR: MAP_DIR, ...extra }
+  return { ...env, SF_MAP_DIR: MAP_DIR, SF_KEY_FILE: KEY_FILE, ...extra }
 }
 
 // tmp 树：sensitive-filter.mjs（根 .env 的加载者）+ codex/proxy.mjs（codex/.env 的加载者）

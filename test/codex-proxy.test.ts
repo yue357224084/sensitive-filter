@@ -2,7 +2,7 @@
 // 测 codex/proxy.mjs：起 mock 上游（同进程随机端口）+ 代理子进程指向 mock。
 // 断言：出站掩码 + instructions 注入 / 确定性编号 / SSE 跨 chunk 拆分还原 / JSON 递归还原 / SF_SKIP。
 // 注意：占位符一律运行时拼接（T 助手 / 字符串分段），源码不写字面真值，注释只用 [SECRET_n] 形（无数字）。
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -37,6 +37,27 @@ function writeMap(dir, pairs) {
 
 let procs = []
 let maps = []
+// 测试进程自身（makeToken）使用隔离密钥，不触碰系统临时目录里的真实密钥文件
+const TEST_KEY_DIR = mkdtempSync(join(tmpdir(), "sf_proxy_key_"))
+const TEST_KEY_FILE = join(TEST_KEY_DIR, "key")
+writeFileSync(TEST_KEY_FILE, "a".repeat(64), "utf8")
+let prevKeyFile: string | undefined
+let prevMapDir: string | undefined
+beforeEach(() => {
+  prevKeyFile = process.env.SF_KEY_FILE
+  prevMapDir = process.env.SF_MAP_DIR
+  process.env.SF_KEY_FILE = TEST_KEY_FILE
+  process.env.SF_MAP_DIR = TEST_KEY_DIR
+})
+afterEach(() => {
+  if (prevKeyFile === undefined) delete process.env.SF_KEY_FILE
+  else process.env.SF_KEY_FILE = prevKeyFile
+  if (prevMapDir === undefined) delete process.env.SF_MAP_DIR
+  else process.env.SF_MAP_DIR = prevMapDir
+})
+afterAll(() => {
+  try { rmSync(TEST_KEY_DIR, { recursive: true, force: true }) } catch { /* ignore */ }
+})
 function cleanup() {
   for (const p of procs) { try { p.kill() } catch {} }
   procs = []
@@ -49,7 +70,7 @@ afterEach(cleanup)
 function cleanEnv(extra) {
   const env = {}
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("SF_")) env[k] = v
-  return { ...env, ...extra }
+  return { ...env, SF_KEY_FILE: TEST_KEY_FILE, ...extra }
 }
 
 // 临时树：复刻 sensitive-filter.mjs + codex/proxy.mjs（相对 import 成立），让代理读不到仓库根的 .env
@@ -471,6 +492,49 @@ describe("codex proxy", () => {
       fields.reasoning_content += x.reasoning_content
     }
     expect(fields).toEqual({ content: SSN_VAL, reasoning_content: SSN_VAL })
+    mock.stop()
+  })
+
+  test("(m) 乱序回归：末尾 delta 被扣时 completed/done 与 finish_reason 帧不得越前", async () => {
+    let mode = "responses"
+    const mock = startMock(() => {
+      const sse = new ReadableStream({
+        start(c) {
+          const send = (o: unknown) => c.enqueue(enc.encode("data: " + JSON.stringify(o) + "\n\n"))
+          if (mode === "responses") {
+            send({ type: "response.output_text.delta", item_id: "m1", output_index: 0, content_index: 0, delta: "tail {" })
+            send({ type: "response.output_text.done", item_id: "m1", output_index: 0, content_index: 0, text: "tail {" })
+            send({ type: "response.completed", response: {} })
+          } else {
+            send({ choices: [{ index: 0, delta: { content: "x [" }, finish_reason: null }] })
+            send({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })
+          }
+          c.enqueue(enc.encode("data: [DONE]\n\n"))
+          c.close()
+        },
+      })
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+    })
+    const proxy = await startProxy(mock.url)
+    const post = async () => {
+      const res = await fetch(proxy.url + "/v1/responses", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ input: "hi" }),
+      })
+      expect(res.status).toBe(200)
+      return (await res.text()).split(/\r?\n\r?\n/).filter(Boolean)
+    }
+    const rFrames = await post()
+    expect(rFrames.map((f) => { try { return JSON.parse(f.replace(/^data: /, "")).type } catch { return f.trim() } }))
+      .toEqual(["response.output_text.delta", "response.output_text.done", "response.completed", "data: [DONE]"])
+    expect(JSON.parse(rFrames[0].replace(/^data: /, "")).delta).toBe("tail {")
+
+    mode = "chat"
+    const cFrames = await post()
+    const p0 = JSON.parse(cFrames[0].replace(/^data: /, ""))
+    const p1 = JSON.parse(cFrames[1].replace(/^data: /, ""))
+    expect(p0.choices[0].delta.content).toBe("x [")
+    expect(p1.choices[0].finish_reason).toBe("stop")
+    expect(cFrames[2].trim()).toBe("data: [DONE]")
     mock.stop()
   })
 })

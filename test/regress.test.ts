@@ -28,17 +28,24 @@ let prevMapDir: string | undefined
 let prevMapKeep: string | undefined
 let mapDir = ""
 
+let prevKeyFile: string | undefined
 beforeEach(() => {
   prevMapDir = process.env.SF_MAP_DIR
   prevMapKeep = process.env.SF_MAP_KEEP
+  prevKeyFile = process.env.SF_KEY_FILE
   mapDir = mkdtempSync(join(tmpdir(), "sf_regress_"))
   process.env.SF_MAP_DIR = mapDir
+  const keyFile = join(mapDir, "key")
+  writeFileSync(keyFile, "a".repeat(64), "utf8")
+  process.env.SF_KEY_FILE = keyFile
 })
 afterEach(() => {
   if (prevMapDir === undefined) delete process.env.SF_MAP_DIR
   else process.env.SF_MAP_DIR = prevMapDir
   if (prevMapKeep === undefined) delete process.env.SF_MAP_KEEP
   else process.env.SF_MAP_KEEP = prevMapKeep
+  if (prevKeyFile === undefined) delete process.env.SF_KEY_FILE
+  else process.env.SF_KEY_FILE = prevKeyFile
   try { rmSync(mapDir, { recursive: true, force: true }) } catch { /* win32 偶发 EBUSY，残留无害 */ }
 })
 
@@ -173,7 +180,8 @@ describe("SF_MASK_* 三功能（子进程隔离 env，py/mjs 行为一致）", (
     delete e.SF_MASK_PRIVATE_IP
     delete e.SF_MASK_VALUES
     delete e.SF_MASK_KEYS
-    return { ...e, ...env }
+    delete e.SF_KEY_FILE
+    return { ...e, SF_KEY_FILE: join(mapDir, "key"), ...env }
   }
   const runCli = (cmd: string, args: string[], input: string, env: Record<string, string> = {}) => {
     const r = spawnSync(cmd, args, { input, encoding: "utf8", timeout: 60000, env: cleanEnv(env) })
@@ -258,6 +266,35 @@ describe("SF_MASK_* 三功能（子进程隔离 env，py/mjs 行为一致）", (
         if (saved[k] === undefined) delete process.env[k]
         else process.env[k] = saved[k]
       }
+    }
+  })
+
+  test("还原只匹配已知 KIND：模板文本 {{foo_abcdefghij}} 不触发未映射告警、原样保留（py/node/ts 一致）", () => {
+    const unknown = "x {{foo_abcdefghij}} y"
+    // ts 插件：不告警
+    const logs: string[] = []
+    const orig = console.error
+    console.error = (...a: any[]) => { logs.push(a.join(" ")) }
+    try {
+      expect(rehydrate(unknown)).toBe(unknown)
+    } finally {
+      console.error = orig
+    }
+    expect(logs.length).toBe(0)
+    // CLI --restore（py/node）同样原样保留
+    const dir = mkdtempSync(join(tmpdir(), "sf_unknown_"))
+    try {
+      const mapPath = join(dir, "map.json")
+      writeFileSync(mapPath, JSON.stringify({ source_sha256: "x", tokens: {} }), "utf8")
+      const replyPath = join(dir, "reply.txt")
+      writeFileSync(replyPath, unknown, "utf8")
+      for (const [cmd, script] of [["python", join(ROOT, "sensitive_filter.py")], [process.execPath, join(ROOT, "sensitive-filter.mjs")]] as const) {
+        const r = spawnSync(cmd, [script, "--restore", replyPath, "--map", mapPath, "--force"], { encoding: "utf8", timeout: 60000 })
+        expect(r.status).toBe(0)
+        expect(r.stdout).toBe(unknown)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 
