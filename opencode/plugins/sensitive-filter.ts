@@ -1028,30 +1028,44 @@ function sseSlotKey(obj: any, path: string[]): string {
   return ""
 }
 
-// 该帧是否是同槽的增量续接事件（delta）；非增量事件（done/completed 等）不消费待续槽
+// 该字段是否是增量续接事件（delta）：Chat 取 choices[i].delta 对象；Responses/Anthropic 取 type 含 delta；
+// 无 type 的裸 JSON 流按路径续接。ping 等保活帧不在此列（由 sseIsKeepAlive 单独处理）。
 function sseIsDelta(obj: any, path: string[]): boolean {
   if (Array.isArray(obj?.choices)) {
     const ch = obj.choices[Number(path[1])]
     return !!(ch && ch.delta && typeof ch.delta === "object")
   }
-  if (typeof obj?.type === "string") return obj.type.endsWith(".delta") || obj.type.includes("delta")
+  if (typeof obj?.type === "string") return obj.type.includes("delta")
+  return true
+}
+
+// 保活/心跳帧（Anthropic ping、空 choices 心跳等）：直接透传，不触发待续帧释放，也不登记待续
+function sseIsKeepAlive(obj: any): boolean {
+  if (obj?.type === "ping") return true
+  if (Array.isArray(obj?.choices) && obj.choices.length === 0) return true
+  return false
+}
+
+// 整帧是否可能续接待续槽：Chat 只要有 choices[i].delta 对象即可（即使同帧带 finish_reason 也先尝试续接）；
+// Responses/Anthropic 仅 type 含 delta 的帧可续接。非续接帧（*.done、response.completed 等）走释放路径。
+function sseFrameMayContinue(obj: any): boolean {
+  if (Array.isArray(obj?.choices)) {
+    for (const ch of obj.choices) {
+      if (ch && typeof ch === "object" && ch.delta && typeof ch.delta === "object") return true
+    }
+    return false
+  }
+  if (typeof obj?.type === "string") return obj.type.includes("delta")
   return true // 无 type 的裸 JSON 流按路径续接
 }
 
-// 整帧是否为增量帧：非增量帧（*.done、response.completed、带 finish_reason 的帧等）不会再续接任何待续槽，
-// 必须先释放全部被扣帧再发出本帧，保证事件顺序不被越前（否则 completed/done 会先于末尾 delta 发出）。
-function sseFrameIsDelta(obj: any): boolean {
-  if (Array.isArray(obj?.choices)) {
-    let hasDelta = false
-    for (const ch of obj.choices) {
-      if (!ch || typeof ch !== "object") continue
-      if (ch.finish_reason !== undefined && ch.finish_reason !== null) return false
-      if (ch.delta && typeof ch.delta === "object") hasDelta = true
-    }
-    return hasDelta
+// 整帧是否宣告结束：Chat choices[i].finish_reason 非空
+function sseFrameFinishes(obj: any): boolean {
+  if (!Array.isArray(obj?.choices)) return false
+  for (const ch of obj.choices) {
+    if (ch && typeof ch === "object" && ch.finish_reason !== undefined && ch.finish_reason !== null) return true
   }
-  if (typeof obj?.type === "string") return obj.type.endsWith(".delta") || obj.type.includes("delta")
-  return true // 无 type 的裸 JSON 流按路径续接
+  return false
 }
 
 // 流式还原器（纯字符串进出，便于单测；不依赖流 API）
@@ -1132,13 +1146,18 @@ class SseRehydrator {
     const curPartials = new Map<string, SsePartialSlot>()
     let out = ""
 
-    // 非增量帧：先释放全部被扣帧（半截文本放回原帧），再处理当前帧；且当前帧自身不登记待续（不会再被续接）
-    if (!sseFrameIsDelta(obj)) {
+    // 保活帧：直接透传，不打断也不释放被扣帧（ping 与待续帧无顺序语义）
+    if (sseIsKeepAlive(obj)) return this.rebuild(p.lines, p.lineIndex, obj)
+
+    // 不可续接的非增量帧（*.done、response.completed 等）：先释放全部被扣帧再处理当前帧，且当前帧不登记待续
+    const canContinue = sseFrameMayContinue(obj)
+    if (!canContinue) {
       out += this.releaseAll()
       return out + this.rebuild(p.lines, p.lineIndex, obj)
     }
 
     // 1) 处理已有待续帧：按逻辑输出标识匹配。同槽增量 → 拼接；其它输出交错 → 保持待续。
+    //    同帧带 finish_reason 的 Chat 帧仍先尝试续接（部分网关把最后一段内容与 finish_reason 放同一帧）。
     const kept: SseHeldFrame[] = []
     for (const f of this.held) {
       const remaining: SsePartialSlot[] = []
@@ -1149,7 +1168,7 @@ class SseRehydrator {
         if (typeof cur !== "string") { remaining.push(h); continue } // 本帧同槽但无该字段（如 content/reasoning 交错）：继续等待
         setAtPath(f.obj, h.path, h.head) // 旧帧只保留已完整的前缀部分
         if (!sseIsDelta(obj, h.path)) {
-          setAtPath(f.obj, h.path, h.head + h.partial) // 非增量帧：半截文本原样放回旧帧，不丢字节
+          setAtPath(f.obj, h.path, h.head + h.partial) // 非续接字段：半截文本原样放回旧帧，不丢字节
           continue
         }
         const combined = h.partial + cur
@@ -1166,6 +1185,19 @@ class SseRehydrator {
       }
       if (remaining.length) kept.push({ obj: f.obj, lines: f.lines, lineIndex: f.lineIndex, partials: remaining })
       else out += this.rebuild(f.lines, f.lineIndex, f.obj)
+    }
+
+    // 同帧带 finish_reason：本帧是结束帧，不再登记新的待续；先放出已扣帧（含本帧被续接完成的）与其余被扣帧，再发本帧
+    const finishing = sseFrameFinishes(obj)
+    if (finishing) {
+      for (const f of kept) {
+        for (const h of f.partials) setAtPath(f.obj, h.path, h.head + h.partial)
+        out += this.rebuild(f.lines, f.lineIndex, f.obj)
+      }
+      // 本帧仍为半截的字段放回原值（不丢字节，不再等待续接）
+      for (const cp of curPartials.values()) setAtPath(obj, cp.path, cp.head + cp.partial)
+      this.held = []
+      return out + this.rebuild(p.lines, p.lineIndex, obj)
     }
 
     // 2) 当前帧中其它字段若出现新的半截前缀（未被上面续接的），按槽登记

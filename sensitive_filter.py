@@ -58,7 +58,8 @@ load_dotenv()
 # 旧格式 [KIND_n] 仅保留还原兼容（旧 map 里的历史会话占位符仍可还原）。
 _HASH_LEN = 10
 _SF_KEY_CACHE = {"path": None, "key": None}
-_TOKEN_RE = re.compile(r"^(?:\{\{[A-Z][A-Z0-9]*_[a-z2-7]{10}\}\}|\[(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\])$")
+# 建映射表与还原候选统一：仅已知 KIND（SECRET/IDCARD/PHONE/BANKCARD/EMAIL/IPV4/HOST）
+_TOKEN_RE = re.compile(r"^(?:\{\{(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4|HOST)_[a-z2-7]{10}\}\}|\[(?:SECRET|IDCARD|PHONE|BANKCARD|EMAIL|IPV4)_\d+\])$")
 # 还原兼容：占位符内部空白与大小写变化（与插件/代理 TOKEN_ANY/canonicalToken 对齐）
 # 仅识别已知 KIND（模板文本如 {{foo_abcdefghij}} 不当候选占位符）
 _TOKEN_STRIP_RE = re.compile(

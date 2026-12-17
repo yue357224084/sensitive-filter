@@ -537,4 +537,50 @@ describe("codex proxy", () => {
     expect(cFrames[2].trim()).toBe("data: [DONE]")
     mock.stop()
   })
+
+  test("(n) 续片与 finish_reason 同帧 / Anthropic ping 夹在占位符中间：代理均能正确还原", async () => {
+    const tok = T("EMAIL", 9)
+    const real = "REAL_A"
+    let mode = "finish"
+    const mock = startMock(() => {
+      const sse = new ReadableStream({
+        start(c) {
+          const send = (o: unknown) => c.enqueue(enc.encode("data: " + JSON.stringify(o) + "\n\n"))
+          if (mode === "finish") {
+            send({ choices: [{ index: 0, delta: { content: "x " + tok.slice(0, -1) }, finish_reason: null }] })
+            send({ choices: [{ index: 0, delta: { content: tok.slice(-1) }, finish_reason: "stop" }] })
+          } else {
+            send({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "x " + tok.slice(0, -1) } })
+            send({ type: "ping" })
+            send({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: tok.slice(-1) } })
+          }
+          c.enqueue(enc.encode("data: [DONE]\n\n"))
+          c.close()
+        },
+      })
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+    })
+    const proxy = await startProxy(mock.url)
+    writeMap(proxy.mapDir, [[tok, real]])
+    const post = async () => {
+      const res = await fetch(proxy.url + "/v1/responses", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ input: "hi" }),
+      })
+      expect(res.status).toBe(200)
+      return (await res.text()).split(/\r?\n\r?\n/).filter(Boolean).map((f) => {
+        const l = f.split("\n").find((x) => x.startsWith("data:"))
+        try { return JSON.parse(l!.slice(5).trim()) } catch { return null }
+      }).filter(Boolean)
+    }
+    const fin = await post()
+    const text = fin.filter((o) => o.choices?.[0]?.delta?.content !== undefined).map((o) => o.choices[0].delta.content).join("")
+    expect(text).toBe("x " + real)
+
+    mode = "ping"
+    const ping = await post()
+    const ptext = ping.filter((o) => o.delta?.text !== undefined).map((o) => o.delta.text).join("")
+    expect(ptext).toBe("x " + real)
+    expect(ping.some((o) => o.type === "ping")).toBe(true)
+    mock.stop()
+  })
 })

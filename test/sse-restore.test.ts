@@ -316,6 +316,45 @@ describe("SSE 流式还原", () => {
     expect(delta).toBe("tail {")
   })
 
+  test("续片与 finish_reason 同帧：先续接同槽再结束，占位符正常还原", () => {
+    const tok = "[" + "EMAIL_9]"
+    const real = "REAL_A"
+    writeMap([[tok, real]])
+    const out = run([
+      frame({ choices: [{ index: 0, delta: { content: "x " + tok.slice(0, -1) }, finish_reason: null }] }),
+      frame({ choices: [{ index: 0, delta: { content: tok.slice(-1) }, finish_reason: "stop" }] }),
+      DONE,
+    ])
+    const content: string[] = []
+    for (const f of out.split("\n\n").filter(Boolean)) {
+      try {
+        const x = JSON.parse(f.replace(/^data: /, "")).choices[0]
+        if (typeof x.delta?.content === "string") content.push(x.delta.content)
+        if (x.finish_reason) content.push("[" + x.finish_reason + "]")
+      } catch { /* [DONE] */ }
+    }
+    expect(content.join("")).toBe("x " + real + "[stop]")
+    expect(out).not.toContain(tok)
+  })
+
+  test("Anthropic ping 夹在占位符中间：直接透传不释放被扣帧，后续续片仍能还原", () => {
+    const tok = "[" + "EMAIL_9]"
+    const real = "REAL_A"
+    writeMap([[tok, real]])
+    const out = run([
+      frame({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "x " + tok.slice(0, -1) } }),
+      frame({ type: "ping" }),
+      frame({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: tok.slice(-1) } }),
+      DONE,
+    ])
+    const frames = out.split("\n\n").filter(Boolean)
+    const parsed = frames.map((f) => { try { return JSON.parse(f.replace(/^data: /, "")) } catch { return null } })
+    const texts = parsed.filter((o) => o && o.delta && typeof o.delta.text === "string").map((o) => o.delta.text)
+    expect(texts.join("")).toBe("x " + real)
+    expect(parsed.some((o) => o && o.type === "ping")).toBe(true)
+    expect(out).not.toContain(tok)
+  })
+
   test("乱序回归：Chat Completions 末尾 delta 以 [ 结尾被扣，finish_reason 帧不得越前", () => {
     const out = run([
       frame({ choices: [{ index: 0, delta: { content: "x [" }, finish_reason: null }] }),
