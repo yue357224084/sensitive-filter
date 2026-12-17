@@ -19,6 +19,7 @@ import os
 import re
 import secrets
 import shutil
+import stat as stat_mod
 import subprocess
 import sys
 import tempfile
@@ -80,6 +81,23 @@ def _canonical_token(t: str) -> str:
     return s.upper()
 
 
+def _assert_key_file_safe(p: str) -> None:
+    """POSIX 下校验密钥文件属主与权限：拒绝他人预置在 /tmp 的文件（属主非当前用户）或组/其他用户可读写的文件。"""
+    if os.name == "nt" or not hasattr(os, "getuid"):
+        return
+    try:
+        st = os.stat(p)
+    except OSError as e:
+        raise RuntimeError(f"[sensitive-filter] 无法读取 HMAC 密钥文件 {p}: {e}") from e
+    if not stat_mod.S_ISREG(st.st_mode):
+        raise RuntimeError(f"[sensitive-filter] HMAC 密钥文件不是普通文件: {p}；请删除该文件或修正 SF_KEY_FILE")
+    if st.st_uid != os.getuid():
+        raise RuntimeError(f"[sensitive-filter] HMAC 密钥文件属主不是当前用户: {p}；请删除该文件或修正 SF_KEY_FILE")
+    if st.st_mode & 0o077:
+        raise RuntimeError(
+            f"[sensitive-filter] HMAC 密钥文件权限过宽: {p} (需 0600)；请执行 chmod 600 或修正 SF_KEY_FILE")
+
+
 def _read_key_file(p: str):
     """读取并校验密钥文件：返回有效密钥内容，不存在返回 None，其余异常明确抛出。"""
     try:
@@ -96,6 +114,7 @@ def _read_key_file(p: str):
     if len(raw) != 64 or len(text) != 64 or any(c not in "0123456789abcdefABCDEF" for c in text):
         raise RuntimeError(
             f"[sensitive-filter] HMAC 密钥文件损坏或格式无效: {p} (需为 64 位十六进制字符串)；请删除该文件后重试或修正 SF_KEY_FILE")
+    _assert_key_file_safe(p)
     return raw
 
 

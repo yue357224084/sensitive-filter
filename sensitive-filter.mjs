@@ -42,6 +42,16 @@ const HASH_LEN = 10
 const B32 = "abcdefghijklmnopqrstuvwxyz234567"
 let sfKeyCache = null
 
+// POSIX 下校验密钥文件属主与权限：拒绝他人预置在 /tmp 的文件（属主非当前用户）或组/其他用户可读写的文件
+function assertKeyFileSafe(p) {
+  if (process.platform === "win32" || typeof process.getuid !== "function") return
+  let st
+  try { st = statSync(p) } catch (e) { throw new Error(`[sensitive-filter] 无法读取 HMAC 密钥文件 ${p}: ${e && (e.message || e)}`) }
+  if (!st.isFile()) throw new Error(`[sensitive-filter] HMAC 密钥文件不是普通文件: ${p}；请删除该文件或修正 SF_KEY_FILE`)
+  if (st.uid !== process.getuid()) throw new Error(`[sensitive-filter] HMAC 密钥文件属主不是当前用户: ${p}；请删除该文件或修正 SF_KEY_FILE`)
+  if ((st.mode & 0o077) !== 0) throw new Error(`[sensitive-filter] HMAC 密钥文件权限过宽: ${p} (需 0600)；请执行 chmod 600 或修正 SF_KEY_FILE`)
+}
+
 // 读取并校验密钥文件：返回有效密钥内容；文件不存在返回 null；其余异常明确抛出（fail-closed）
 function readKeyFile(p) {
   let r
@@ -54,6 +64,7 @@ function readKeyFile(p) {
   if (r.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(r.toString("utf8"))) {
     throw new Error(`[sensitive-filter] HMAC 密钥文件损坏或格式无效: ${p} (需为 64 位十六进制字符串)；请删除该文件后重试或修正 SF_KEY_FILE`)
   }
+  assertKeyFileSafe(p)
   return Buffer.from(r)
 }
 

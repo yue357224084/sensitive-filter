@@ -6,7 +6,7 @@
 // 注意：所有占位符与样本运行时拼接，源码不写字面形态。
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -374,6 +374,18 @@ describe("SF_MASK_* 三功能（子进程隔离 env，py/mjs 行为一致）", (
       // 有效密钥（64 位 hex）可正常读取；新密钥文件不覆盖既有文件
       const goodKey = join(dir, "goodkey")
       writeFileSync(goodKey, "a".repeat(64), "utf8")
+      // POSIX：权限过宽（0644）必须拒绝；属主校验依赖真实 uid，无法在测试里伪造
+      if (process.platform !== "win32" && typeof process.getuid === "function") {
+        chmodSync(goodKey, 0o644)
+        for (const [cmd, script] of [["python", join(ROOT, "sensitive_filter.py")], [process.execPath, join(ROOT, "sensitive-filter.mjs")]] as const) {
+          const r = spawnSync(cmd, [script, "--no-gitleaks"], {
+            input, encoding: "utf8", timeout: 60000, env: cleanEnv({ SF_KEY_FILE: goodKey }),
+          })
+          expect(r.status).not.toBe(0)
+          expect(r.stderr).toContain("权限")
+        }
+        chmodSync(goodKey, 0o600)
+      }
       for (const [cmd, script] of [["python", join(ROOT, "sensitive_filter.py")], [process.execPath, join(ROOT, "sensitive-filter.mjs")]] as const) {
         const r = spawnSync(cmd, [script, "--no-gitleaks"], {
           input, encoding: "utf8", timeout: 60000, env: cleanEnv({ SF_KEY_FILE: goodKey }),
