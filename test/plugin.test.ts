@@ -52,10 +52,13 @@ const realPhone = "1390000000" + "1"
 const mapPath = join(TEST_DIR, "sensitive_filter_map_paritytest.json")
 
 // 映射文件 tokens 是双向字典: {token: 原值, 原值: token}（与部署插件契约一致）
+let mapSeq = 0
 function writeMap(p, pairs) {
   const tokens = {}
   for (const [tok, val] of pairs) { tokens[tok] = val; tokens[val] = tok }
-  writeFileSync(p, JSON.stringify({
+  // 每次写入用独立文件名：避免同毫秒内覆盖同名 map 导致 scanMaps 的 mtime 缓存键不失效
+  const target = p.replace(/\.json$/, "_" + (++mapSeq) + ".json")
+  writeFileSync(target, JSON.stringify({
     source_sha256: createHash("sha256").update("x").digest("hex"),
     tokens,
   }), "utf8")

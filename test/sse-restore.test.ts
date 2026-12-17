@@ -58,7 +58,7 @@ afterEach(() => {
   else process.env.SF_MAP_DIR = prevDir
   if (prevKeyFile === undefined) delete process.env.SF_KEY_FILE
   else process.env.SF_KEY_FILE = prevKeyFile
-  try { rmSync(dir, { recursive: true, force: true }) } catch { /* win32 偶发 EBUSY，无害 */ }
+  if (dir) try { rmSync(dir, { recursive: true, force: true }) } catch { /* win32 偶发 EBUSY，无害 */ }
 })
 
 describe("SSE 流式还原", () => {

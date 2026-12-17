@@ -42,7 +42,7 @@ afterEach(() => {
   else process.env.SF_MAP_DIR = prevMapDir
   if (prevKeyFile === undefined) delete process.env.SF_KEY_FILE
   else process.env.SF_KEY_FILE = prevKeyFile
-  try { rmSync(mapDir, { recursive: true, force: true }) } catch { /* win32 偶发 EBUSY，残留无害 */ }
+  if (mapDir) try { rmSync(mapDir, { recursive: true, force: true }) } catch { /* win32 偶发 EBUSY，残留无害 */ }
 })
 
 describe("fail-closed 误阻断修复", () => {
